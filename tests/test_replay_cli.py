@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -35,9 +36,9 @@ _spec.loader.exec_module(replay)  # type: ignore[union-attr]
 
 
 # One path separator: "/", JSON-escaped "\\/", backslashes (single or escaped), or "%2F".
-_SEP = r"(?:\\*/|\\+|%2[Ff])"
+_SEP = r"(?:\\*/|\\+|%2[Ff]|%5[Cc])"
 _HOME_PATH_RE = re.compile(
-    rf"(?:[A-Za-z]:)?{_SEP}(?:users|home){_SEP}[\w.-]+|-(?:users|home)-[\w.]+",
+    rf"(?:[A-Za-z](?::|%3[Aa]))?{_SEP}(?:users|home){_SEP}[\w.-]+|-(?:users|home)-[\w.]+",
     re.IGNORECASE,
 )
 
@@ -371,6 +372,14 @@ class TestSyntheticCorpus:
                 if r.get("type") == "truncated"]
         assert len(real) == 1
         real_keys = set(real[0])
+        fmt = "%Y-%m-%dT%H:%M:%SZ"  # what capture-jsonl-fixture.py writes
+        datetime.strptime(real[0]["captured_at"], fmt)
+        found = {p.name for p in _FIXTURES.glob("*-truncated.jsonl")}
+        assert found == {
+            "long-session-truncated.jsonl",
+            "short-session-14msg-truncated.jsonl",
+            "short-session-5msg-truncated.jsonl",
+        }
         for path in sorted(_FIXTURES.glob("*-truncated.jsonl")):
             raw = path.read_bytes()
             records = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
@@ -378,6 +387,10 @@ class TestSyntheticCorpus:
             assert len(markers) == 1, path.name
             marker = markers[0]
             assert set(marker) == real_keys, path.name
+            for k in real_keys:
+                assert type(marker[k]) is type(real[0][k]), (path.name, k)
+            assert isinstance(marker["captured_at"], str), path.name
+            datetime.strptime(marker["captured_at"], fmt)
             assert isinstance(marker["original_records"], int), path.name
             assert marker["original_records"] > len(records), path.name
             assert isinstance(marker["original_bytes"], int), path.name
@@ -398,6 +411,8 @@ class TestSyntheticCorpus:
         ("%2fhome%2fbob", ["%2fhome%2fbob"]),
         (r"c:\users\alice\private", [r"c:\users\alice"]),
         ("C:/Users/bob", ["C:/Users/bob"]),
+        (r"C%3A%5CUsers%5Cbob", [r"C%3A%5CUsers%5Cbob"]),
+        (r"c%3a%5chome%5cbob", [r"c%3a%5chome%5cbob"]),
         ("D:/home/bob", ["D:/home/bob"]),
         ("/workspace/obsidian-brain", []),
         ("/workspace/obsidian-brain--issue-a", []),

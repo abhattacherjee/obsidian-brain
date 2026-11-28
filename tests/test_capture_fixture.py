@@ -91,7 +91,11 @@ def test_rename_cwd_rewrites_every_record(tmp_path):
     ])
     assert rc == 0
     lines = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
+    src_with_cwd = sum(
+        1 for l in src.read_text().splitlines() if l.strip() and "cwd" in json.loads(l)
+    )
     cwds = [r["cwd"] for r in lines if "cwd" in r]
     assert cwds, "expected at least one record with cwd"
+    assert len(cwds) == src_with_cwd, "rewrite dropped cwd from a record"
     assert all(c == "/workspace/obsidian-brain" for c in cwds)
     assert not any("original-project" in c for c in cwds)

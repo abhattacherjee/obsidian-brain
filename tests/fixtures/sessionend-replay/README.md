@@ -13,7 +13,7 @@ to that path. Run with an isolated `HOME` and vault. The CLI stages each fixture
 at `.claude/projects/<cwd-slug>/replay-<fixture-stem>.jsonl` under that home
 and passes the fixture stem to SessionEnd as its session ID.
 
-For a manual SessionEnd replay without `--dry-run`, set `OBSIDIAN_BRAIN_CAPTURE_DISABLED=1`, for example `OBSIDIAN_BRAIN_CAPTURE_DISABLED=1 HOME="$ISOLATED_HOME" python3 scripts/dev-test/replay-sessionend.py --jsonl <fixture> --cwd <cwd> --json`. Without it, the replay can reach `_launch_capture` and start a detached `claude -p`; the pytest suite sets it in `tests/conftest.py`.
+For every manual SessionEnd replay, with or without `--dry-run`, set `OBSIDIAN_BRAIN_CAPTURE_DISABLED=1`. `--dry-run` still runs the SessionEnd hook, whose `finally` block calls `_launch_capture`. For example `OBSIDIAN_BRAIN_CAPTURE_DISABLED=1 HOME="$ISOLATED_HOME" python3 scripts/dev-test/replay-sessionend.py --jsonl <fixture> --cwd <cwd> --json`. Without it, the replay can reach `_launch_capture` and start a detached `claude -p`; the pytest suite sets it in `tests/conftest.py`.
 
 | Fixture | What it exercises | SessionEnd (`--json`) | `msgs` | Vault writes | Reaper (`--mode reaper --dry-run --json`) | Reaped |
 | --- | --- | --- | --- | ---: | --- | ---: |
