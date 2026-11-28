@@ -2509,7 +2509,8 @@ class TestDecisionTimeIsBounded:
     # label -> command. Chosen to stress the three shapes rounds 1-3 each
     # found a fail-open or a blowup in: unbalanced quotes (CRIT-3), a long
     # run of global-option tokens (more `_GLOBAL_OPTS` iterations), and an
-    # argument near the stdin cap (`_push_invocations`'s `_SHLEX_MAX` path).
+    # argument near the stdin cap (the old hook sent it down a `_SHLEX_MAX`
+    # shortcut; v1.5.0 splits it with `_split_posix`).
     ADVERSARIAL_INPUTS = {
         "2000 unbalanced double-quotes":
             "git -a " + '"' * 2000 + " x",
@@ -3656,15 +3657,14 @@ class TestProtectedBranchDeletionIsBlocked:
         # every quoted token".
         ("singly-quoted release ref still stands down",
          f"{PUSH} --delete origin 'release/x'", "allow"),
-        # `_push_invocations` skips `shlex` for an argument string past
-        # `_SHLEX_MAX` (it is quadratic in a single token's length). That
-        # shortcut must not become a way to hide a ref: the whitespace split
-        # keeps the quotes on, and `_bare_ref` is what takes them off again.
+        # These two rows date from the old hook, which skipped `shlex` past
+        # `_SHLEX_MAX` (100,000 characters). v1.5.0 splits both sizes with
+        # `_split_posix`, so the rows now check that a quoted protected ref is
+        # still denied at both sizes.
         ("quoted protected ref past the shlex bound",
          f"{PUSH} --delete origin release/x " + "b" * 100_001 + f' "{MAIN}"',
          "deny"),
-        # The same shape under the bound, which DOES go through shlex — so the
-        # row above is testing the shortcut rather than just the ref matcher.
+        # The same shape at a small size (see the note above).
         ("quoted protected ref under the shlex bound",
          f"{PUSH} --delete origin release/x " + "b" * 10 + f' "{MAIN}"',
          "deny"),
@@ -3775,20 +3775,25 @@ class TestProtectedBranchDeletionIsBlocked:
             work, env, "prevent-direct-push", command)
         assert got == expected, f"{label}: expected {expected}, got {got}"
 
+    # The bar on one hook run of the 900 KB command, in seconds. On a laptop
+    # the hook takes ~0.7 s with its linear splitter and ~6.1 s with
+    # `shlex.split` swapped in. CI runs this test alone in timed-tests (#531).
+    STALL_BOUND_S = 3.0
+
     def test_a_large_command_does_not_stall_the_gate(self, tmp_path):
-        """`shlex` is quadratic in the length of a single argument.
+        """A ~900 KB argument must not stall the push gate.
 
-        This hook runs before EVERY Bash tool call, and the payload cap
-        upstream is 1 MB. Handing `shlex` a ~900 KB argument took 5.6s, against
-        0.03s for the same command on `develop` — measured, a ~185x regression
-        introduced by the delete gate itself. `_push_invocations` now skips
-        `shlex` past `_SHLEX_MAX`, which brought it back to 0.04s.
+        `shlex.split` is quadratic in the length of one argument. This hook
+        runs before every Bash call and reads up to 1 MB. The v1.5.0 hook
+        splits with `_split_posix`, which gives the same result as
+        `shlex.split` in linear time (harden-repo #97).
 
-        The bound is generous on purpose: it sits far below the 5.6s the
-        unfixed path took, and far above the ~0.04s the fixed one does, so it
-        catches the regression without going flaky on a loaded CI runner. The
-        verdict is asserted alongside the timing — a fast ALLOW would be the
-        worst possible way to pass this test.
+        Measured on a laptop: 0.7 s for this command with `_split_posix`, and
+        6.1 s with `shlex.split` swapped in. The bar is `STALL_BOUND_S`.
+        Under xdist on CI the run took 1.2-2.4 s, and twice 5-5.7 s next to
+        busy workers, so CI runs this test alone in timed-tests (#531).
+
+        The verdict is asserted on every run: a fast ALLOW must fail.
         """
         work, env = TestHookBlockingPathsFire._repo(tmp_path)
         self._stall_gate(work, env)
@@ -3801,9 +3806,9 @@ class TestProtectedBranchDeletionIsBlocked:
             _fail_timing(miss)
 
     def _large_command_stall(self, work, env):
-        """One timed run of the 900 KB command: None when it is under the
-        3.0 s bound, else why not. The verdict is asserted on every run and
-        never retried -- a fast ALLOW is a failure, not noise."""
+        """One timed run of the 900 KB command: None when it is under
+        `STALL_BOUND_S`, else why not. The verdict is asserted on every run
+        and never retried -- a fast ALLOW is a failure, not noise."""
         command = (f"{self.PUSH} --delete origin release/x "
                    + "b" * 900_000 + f" {self.MAIN}")
         started = time.monotonic()
@@ -3811,16 +3816,19 @@ class TestProtectedBranchDeletionIsBlocked:
             work, env, "prevent-direct-push", command)
         elapsed = time.monotonic() - started
         assert got == "deny", f"a 900 KB command must still deny, got {got}"
-        if elapsed < 3.0:
+        if elapsed < self.STALL_BOUND_S:
             return None
         return _TimingMiss(
-            f"the gate took {elapsed:.2f}s on a 900 KB command; the quadratic "
-            f"shlex path is back (it measured 5.6s, the fixed path 0.04s)",
-            elapsed / 3.0)
+            f"the gate took {elapsed:.2f}s on a 900 KB command, over the "
+            f"{self.STALL_BOUND_S:.1f}s bar; the linear splitter "
+            f"(_split_posix) takes ~0.7s on a laptop and shlex.split ~6.1s, "
+            f"so a quadratic split is the likely cause",
+            elapsed / self.STALL_BOUND_S)
 
     def test_a_gate_that_really_stalls_still_fails(self, tmp_path, monkeypatch):
         """The negative control on the retry (#437): a hook with a planted
-        3.5 s stall misses the 3.0 s bound on both runs, so the retry cannot
+        stall half a second over ``STALL_BOUND_S`` misses the bar on both
+        runs, so the retry cannot
         turn a real regression into a pass. It goes through ``_stall_gate``,
         the same path the real test takes, so deleting the failure call there
         turns this red."""
@@ -3830,7 +3838,9 @@ class TestProtectedBranchDeletionIsBlocked:
         anchor = "input_data, _input_problem = _read_hook_input()"
         assert src.count(anchor) == 1, "the plant's anchor line moved"
         hook.write_text(src.replace(
-            anchor, "import time as _t; _t.sleep(3.5)\n" + anchor),
+            anchor,
+            f"import time as _t; _t.sleep({self.STALL_BOUND_S + 0.5})\n"
+            + anchor),
             encoding="utf-8")
         monkeypatch.setenv("CI", "true")
         calls = []
@@ -4918,20 +4928,12 @@ class TestPreflightTokenSurvivesADeniedCall:
     CLAIM_HOLD = _vendored_hook_constant("require-preflight", "CLAIM_HOLD_SECONDS")
 
     @staticmethod
-    def _token_path(work):
-        """`/tmp/.preflight-token-<md5[:8]>`, keyed on the realpath of
-        `git rev-parse --path-format=absolute --git-common-dir`, as both
-        require-preflight.py's _get_token_path() and commit-preflight.sh
-        compute it."""
-        import hashlib
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX"))}
-        common = subprocess.run(
-            ["git", "-C", str(work), "rev-parse", "--path-format=absolute",
-             "--git-common-dir"],
-            env=env, check=True, capture_output=True, text=True).stdout.strip()
-        h = hashlib.md5(os.path.realpath(common).encode()).hexdigest()[:8]
-        return Path(f"/tmp/.preflight-token-{h}")
+    def _token_path(work, env=None):
+        """The vendored pair's token path for *work* (see
+        tests/preflight_token.py): under the test's tmp HOME, keyed on the
+        realpath of the git common dir, in a 0700 directory."""
+        from preflight_token import token_path
+        return token_path(work, env)
 
     @staticmethod
     def _git(work, env, *args):
@@ -4943,7 +4945,12 @@ class TestPreflightTokenSurvivesADeniedCall:
     @pytest.fixture
     def repo(self, tmp_path):
         work, env = TestHookBlockingPathsFire._repo(tmp_path)
-        token = self._token_path(work)
+        # One HOME for the hook and the preflight (_isolated_home uses the
+        # same directory), so both name the same token path (#532).
+        home = work.parent / "home"
+        home.mkdir(exist_ok=True)
+        env = {**env, "HOME": str(home)}
+        token = self._token_path(work, env)
         yield work, env, token
         token.unlink(missing_ok=True)
         Path(f"{token}.lock").unlink(missing_ok=True)
@@ -5484,7 +5491,7 @@ class TestPreflightTokenSurvivesADeniedCall:
         if init.returncode != 0:
             pytest.skip("this git cannot make a SHA-256 repo")
         self._git(work, env, self.C, "-q", "--allow-empty", "-m", "seed")
-        token = self._token_path(work)
+        token = self._token_path(work, env)
         try:
             self._write_token(work, env, token)
             data = json.loads(token.read_text())
@@ -5509,7 +5516,8 @@ class TestPreflightTokenSurvivesADeniedCall:
         self._git(work, env, "add", "f.txt")
         proc = subprocess.run(
             ["bash", "scripts/commit-preflight.sh", "--skip-tests", "probe"],
-            cwd=work, env=env, capture_output=True, text=True, timeout=60)
+            cwd=work, env=self._isolated_home(work, env), capture_output=True,
+            text=True, timeout=60)
         assert proc.returncode == 0, proc.stdout[-400:] + proc.stderr[-400:]
         data = json.loads(token.read_text())
         assert data["head"] == self._git(work, env, "rev-parse", "HEAD")
@@ -5518,9 +5526,18 @@ class TestPreflightTokenSurvivesADeniedCall:
         assert self._decide(work, env, self.REG) == "allow"
         assert token.exists()
 
-    # --- --allow-empty (#116) -------------------------------------------------
+    # --- the preflight's arguments ------------------------------------------
+    # #116 added --allow-empty; it went with the move to the harden-repo
+    # v1.5.0 template (#532), whose argument parser is outside the marker
+    # blocks. These pin that the flag fails closed rather than skipping.
 
-    EMPTY = "git " + C + " --allow-empty -m marker"
+    @staticmethod
+    def _isolated_home(work, env):
+        """The preflight's env with HOME under the test's tmp dir, so its
+        `_heavy` never finds the live ~/.claude/bin/heavy (#525)."""
+        home = work.parent / "home"
+        home.mkdir(exist_ok=True)
+        return {**env, "HOME": str(home)}
 
     def _preflight(self, work, env, *args):
         if not (work / "scripts").exists():
@@ -5528,94 +5545,24 @@ class TestPreflightTokenSurvivesADeniedCall:
             shutil.copy("scripts/commit-preflight.sh", work / "scripts")
         return subprocess.run(
             ["bash", "scripts/commit-preflight.sh", *args],
-            cwd=work, env=env, capture_output=True, text=True, timeout=60)
+            cwd=work, env=self._isolated_home(work, env), capture_output=True,
+            text=True, timeout=60)
 
-    def test_allow_empty_mints_a_token_for_an_empty_commit(self, repo):
-        work, env, token = repo
-        proc = self._preflight(work, env, "--allow-empty")
-        assert proc.returncode == 0, proc.stdout[-400:] + proc.stderr[-400:]
-        data = json.loads(token.read_text())
-        assert data["head"] == self._git(work, env, "rev-parse", "HEAD")
-        assert data["staged_files"] == 0
-        assert data["skip_reason"] == "empty commit (--allow-empty)"
-        assert self._decide(work, env, self.EMPTY) == "allow"
-
-    def test_the_empty_commit_spends_the_token(self, repo):
-        """Single use: once the empty commit has landed and real changes
-        are staged, the same token does not cover a second commit.
-
-        This passed vacuously before #418: the fixture looked for the token
-        at our old path, where the vendored preflight never writes, so "no
-        token" was all it saw. The claim is released first, or the deny
-        would be the claim hold, which keeps the token."""
-        work, env, token = repo
-        assert self._preflight(work, env, "--allow-empty").returncode == 0
-        assert token.exists()
-        assert self._decide(work, env, self.EMPTY) == "allow"
-        self._git(work, env, self.C, "-q", "--allow-empty", "-m", "marker")
-        (work / "f.txt").write_text("x")
-        self._git(work, env, "add", "f.txt")
-        self._release_claim(token)
-        decision, reason = self._decide_with_reason(work, env, self.REG)
-        assert decision == "deny"
-        assert "staged files changed since preflight ran" in reason, reason[:200]
-        assert not token.exists()
-
-    def test_allow_empty_refuses_when_files_are_staged(self, repo):
-        """Otherwise --allow-empty would be a way to skip the tests on real
-        changes."""
+    def test_allow_empty_is_refused_and_writes_no_token(self, repo):
+        """An unknown flag must not become a way to skip the checks."""
         work, env, token = repo
         (work / "f.txt").write_text("x")
         self._git(work, env, "add", "f.txt")
-        proc = self._preflight(work, env, "--allow-empty")
-        assert proc.returncode == 1
-        assert "files are staged" in proc.stdout
-        assert not token.exists()
-
-    def test_allow_empty_refuses_unstaged_tracked_changes(self, repo):
-        """The hook checks only expiry and HEAD, so `git commit -a` or
-        `git commit -m x <path>` would commit these with no scan or test."""
-        work, env, token = repo
-        (work / "f.txt").write_text("x")
-        self._git(work, env, "add", "f.txt")
-        self._git(work, env, self.C, "-q", "-m", "track f")
-        (work / "f.txt").write_text("changed")
         proc = self._preflight(work, env, "--allow-empty")
         assert proc.returncode == 1, proc.stdout[-400:]
-        assert "unstaged changes" in proc.stdout
-        assert "f.txt" in proc.stdout
+        assert "Unknown option: --allow-empty" in proc.stdout
         assert not token.exists()
 
-    def test_allow_empty_still_allows_an_untracked_file(self, repo):
-        """`git commit -a` never takes untracked files, and a pathspec
-        naming one errors in git, so an untracked file cannot slip through."""
-        work, env, token = repo
-        (work / "new.txt").write_text("x")
-        proc = self._preflight(work, env, "--allow-empty")
-        assert proc.returncode == 0, proc.stdout[-400:] + proc.stderr[-400:]
-        assert token.exists()
-
-    def test_allow_empty_refuses_when_git_cannot_read_the_index(self, repo):
-        """The staged list falls back to empty when git fails, so the flag
-        asks git itself, and a git error is not "nothing staged"."""
-        work, env, token = repo
-        self._preflight(work, env, "--not-a-flag")  # copies the script in
-        shim = work.parent / "fatal-git"
-        shim.mkdir()
-        (shim / "git").write_text("#!/bin/sh\nexit 128\n")
-        (shim / "git").chmod(0o755)
-        env = dict(env, PATH=f"{shim}{os.pathsep}{env.get('PATH', '')}")
-        proc = self._preflight(work, env, "--allow-empty")
-        assert proc.returncode == 1, proc.stdout[-400:]
-        assert "Could not read the git index (git exited 128)" in proc.stdout
-        assert not token.exists()
-
-    def test_nothing_staged_without_the_flag_is_still_refused(self, repo):
+    def test_nothing_staged_is_refused(self, repo):
         work, env, token = repo
         proc = self._preflight(work, env)
         assert proc.returncode == 1
         assert "No staged files" in proc.stdout
-        assert "--allow-empty" in proc.stdout
         assert not token.exists()
 
     def test_the_token_counts_staged_files_exactly(self, repo):
