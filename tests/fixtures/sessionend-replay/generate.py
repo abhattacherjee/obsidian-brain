@@ -1,6 +1,7 @@
 """Generate the six synthetic SessionEnd replay transcripts."""
 
 import argparse
+import importlib.util
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -72,15 +73,22 @@ def serialize(rows):
     return "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode("utf-8")
 
 
+def _capture_module():
+    path = Path(__file__).resolve().parents[3] / "scripts" / "dev-test" / "capture-jsonl-fixture.py"
+    spec = importlib.util.spec_from_file_location("capture_jsonl_fixture", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def truncate(rows, head):
+    # Build the marker with the capture script's own code path.
     # The six tail rows start with the tool call in the final turn.
-    marker = {
-        "type": "truncated",
-        "captured_at": "2001-01-03T00:00:00Z",
-        "original_records": len(rows),
-        "original_bytes": len(serialize(rows)),
-    }
-    return rows[:head] + [marker] + rows[-6:]
+    built = _capture_module()._build_truncated(rows, head, 6, len(rows), len(serialize(rows)))
+    for row in built:
+        if row.get("type") == "truncated":
+            row["captured_at"] = "2001-01-03T00:00:00Z"  # builder uses now()
+    return built
 
 
 def main():

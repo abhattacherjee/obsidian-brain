@@ -38,7 +38,7 @@ _spec.loader.exec_module(replay)  # type: ignore[union-attr]
 # One path separator: "/", JSON-escaped "\\/", backslashes (single or escaped), or "%2F".
 _SEP = r"(?:\\*/|\\+|%2[Ff]|%5[Cc])"
 _HOME_PATH_RE = re.compile(
-    rf"(?:[A-Za-z](?::|%3[Aa]))?{_SEP}(?:users|home){_SEP}[\w.-]+|-(?:users|home)-[\w.]+",
+    rf"(?:[A-Za-z](?::|%3[Aa]))?{_SEP}(?:users|home){_SEP}(?:%40|[\w.@-])+|-(?:users|home)-[\w.@]+",
     re.IGNORECASE,
 )
 
@@ -356,45 +356,46 @@ class TestSyntheticCorpus:
             assert _home_path_hits(text) == [], path.name
             if path.suffix == ".jsonl":
                 # Decode each line so JSON escapes cannot hide a path.
-                for n, line in enumerate(text.splitlines(), 1):
+                # Split on b"\n" only: U+2028 inside a JSON string is valid.
+                for n, raw_line in enumerate(data.split(b"\n"), 1):
+                    if not raw_line:
+                        continue
+                    line = raw_line.decode("utf-8")
                     for string in _json_strings(json.loads(line)):
                         assert _home_path_hits(string) == [], f"{path.name}:{n}"
         assert total_bytes > 0
 
-    def test_truncation_marker_matches_capture_script(self, tmp_path):
+    def test_truncation_markers_come_from_capture_script(self):
+        # generate.py uses the capture script's own builder, so
+        # test_generator_is_byte_identical catches any change to its fields.
         capture_path = _REPO_ROOT / "scripts" / "dev-test" / "capture-jsonl-fixture.py"
         spec = importlib.util.spec_from_file_location("capture_jsonl_marker", capture_path)
         capture = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(capture)  # type: ignore[union-attr]
-        # Marker built by the capture script's real code path.
-        rows = [{"type": "user", "n": i} for i in range(5)]
-        real = [r for r in capture._build_truncated(rows, 1, 1, 5, 100)
-                if r.get("type") == "truncated"]
-        assert len(real) == 1
-        real_keys = set(real[0])
-        fmt = "%Y-%m-%dT%H:%M:%SZ"  # what capture-jsonl-fixture.py writes
-        datetime.strptime(real[0]["captured_at"], fmt)
-        found = {p.name for p in _FIXTURES.glob("*-truncated.jsonl")}
-        assert found == {
+        names = {
             "long-session-truncated.jsonl",
             "short-session-14msg-truncated.jsonl",
             "short-session-5msg-truncated.jsonl",
         }
-        for path in sorted(_FIXTURES.glob("*-truncated.jsonl")):
-            raw = path.read_bytes()
-            records = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+        for name in sorted(names):
+            raw = (_FIXTURES / name).read_bytes()
+            records = [json.loads(ln.decode("utf-8")) for ln in raw.split(b"\n") if ln]
             markers = [r for r in records if r.get("type") == "truncated"]
-            assert len(markers) == 1, path.name
-            marker = markers[0]
-            assert set(marker) == real_keys, path.name
-            for k in real_keys:
-                assert type(marker[k]) is type(real[0][k]), (path.name, k)
-            assert isinstance(marker["captured_at"], str), path.name
-            datetime.strptime(marker["captured_at"], fmt)
-            assert isinstance(marker["original_records"], int), path.name
-            assert marker["original_records"] > len(records), path.name
-            assert isinstance(marker["original_bytes"], int), path.name
-            assert marker["original_bytes"] > len(raw), path.name
+            assert len(markers) == 1, name
+            assert type(markers[0]["original_records"]) is int, name
+            assert markers[0]["original_records"] > len(records), name
+            assert type(markers[0]["original_bytes"]) is int, name
+            assert markers[0]["original_bytes"] > len(raw), name
+        rows = [{"type": "user", "n": i} for i in range(5)]
+        built = [r for r in capture._build_truncated(rows, 1, 1, 5, 100)
+                 if r.get("type") == "truncated"]
+        assert len(built) == 1
+        assert built[0]["original_records"] == 5
+        assert built[0]["original_bytes"] == 100
+        value = built[0]["captured_at"]
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        assert isinstance(value, str)
+        assert datetime.strptime(value, fmt).strftime(fmt) == value
 
     @pytest.mark.parametrize("text,expected", [
         ("/Users/alice/x", ["/Users/alice"]),
@@ -403,6 +404,8 @@ class TestSyntheticCorpus:
         (r"C:\Users\alice\x", [r"C:\Users\alice"]),
         (r"c:\\Users\\alice\\x", [r"c:\\Users\\alice"]),
         ("/users/bob", ["/users/bob"]),
+        ("/Users/@alice", ["/Users/@alice"]),
+        (r"C%3A%5CUsers%5C%40alice", [r"C%3A%5CUsers%5C%40alice"]),
         ("-users-bob-x", ["-users-bob"]),
         ("-home-bob-dev", ["-home-bob"]),
         (r"\/home\/alice\/private", [r"\/home\/alice"]),
