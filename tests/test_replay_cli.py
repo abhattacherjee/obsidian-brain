@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -24,12 +25,18 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _REPLAY_SCRIPT = _REPO_ROOT / "scripts" / "dev-test" / "replay-sessionend.py"
-_FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "dropped-sessions"
+_FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "sessionend-replay"
+_CWD = "/workspace/obsidian-brain"
 
 # Import the script as a module (filename has hyphens).
 _spec = importlib.util.spec_from_file_location("replay_sessionend", _REPLAY_SCRIPT)
 replay = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(replay)  # type: ignore[union-attr]
+
+
+def _home_path_hits(text: str) -> list[str]:
+    # Windows paths can appear literally in Markdown or escaped in a JSON string.
+    return re.findall(r"(?:/(?:Users|home)/|[A-Za-z]:\\+Users\\+)[\w.-]+|-Users-[\w.]+", text)
 
 
 @pytest.fixture
@@ -75,7 +82,7 @@ class TestReplayCliArgparse:
 
     def test_invalid_mode(self):
         result = _run_cli(
-            "--jsonl", str(_FIXTURES / "d63cc484-3min-14msg.jsonl"),
+            "--jsonl", str(_FIXTURES / "short-session-14msg-truncated.jsonl"),
             "--cwd", "/fake",
             "--mode", "bogus",
         )
@@ -90,8 +97,8 @@ class TestReplayCliArgparse:
 
     def test_dry_run_does_not_touch_disk(self, isolated_home):
         result = _run_cli(
-            "--jsonl", str(_FIXTURES / "d63cc484-3min-14msg.jsonl"),
-            "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
+            "--jsonl", str(_FIXTURES / "short-session-14msg-truncated.jsonl"),
+            "--cwd", _CWD,
             "--dry-run",
             "--json",
             env_extra={"HOME": str(isolated_home), "_REAL_VAULT_GUARD": "1"},
@@ -107,7 +114,7 @@ class TestReplayCliArgparse:
         """Guard at _run_sessionend line ~174: --jsonl provided but file missing."""
         result = _run_cli(
             "--jsonl", str(tmp_path / "nonexistent.jsonl"),
-            "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
+            "--cwd", _CWD,
             env_extra={"HOME": str(isolated_home), "_REAL_VAULT_GUARD": "1"},
         )
         assert result.returncode == 2
@@ -168,8 +175,8 @@ class TestReplayCliCaptureAlgorithm:
         config_path.write_text(json.dumps(cfg))
 
         result = _run_cli(
-            "--jsonl", str(_FIXTURES / "d63cc484-3min-14msg.jsonl"),
-            "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
+            "--jsonl", str(_FIXTURES / "short-session-14msg-truncated.jsonl"),
+            "--cwd", _CWD,
             "--json",
             env_extra={"HOME": str(isolated_home), "_REAL_VAULT_GUARD": "1"},
         )
@@ -181,39 +188,12 @@ class TestReplayCliCaptureAlgorithm:
             f"got {out['outcome']!r}. If this is NO_LOG_LINE_EMITTED, #123 regressed."
         )
 
-    def test_dry_run_intercepts_write_vault_note_call(self, isolated_home, tmp_path):
-        """Behavioral test for --dry-run: synthesize a fixture that passes thresholds,
-        assert vault_writes is non-empty AND no .md file lands on disk.
-
-        Closes the AC3 coverage gap: all 5 H1/H2 fixtures hit
-        SKIPPED_BELOW_THRESHOLD before reaching write_vault_note, so the
-        dry-run patch (whose 4-arg signature was silently broken until
-        Copilot R2) was previously unprotected against regressions.
-        """
-        # Build a JSONL with 5 user messages spanning 5 minutes (passes
-        # min_messages: 3 + min_duration_minutes: 2 thresholds).
-        fixture = tmp_path / "synthetic-write-path.jsonl"
-        records = []
-        for i in range(5):
-            records.append(json.dumps({
-                "type": "user",
-                "uuid": f"00000000-0000-0000-0000-{i:012d}",
-                "timestamp": f"2026-05-01T00:{i * 2:02d}:00.000Z",
-                "cwd": "/Users/abhishek/dev/claude_workspace/obsidian-brain",
-                "message": {"role": "user", "content": f"user message {i} " * 50},
-            }))
-            records.append(json.dumps({
-                "type": "assistant",
-                "uuid": f"11111111-1111-1111-1111-{i:012d}",
-                "timestamp": f"2026-05-01T00:{i * 2:02d}:30.000Z",
-                "cwd": "/Users/abhishek/dev/claude_workspace/obsidian-brain",
-                "message": {"role": "assistant", "content": f"reply {i} " * 50},
-            }))
-        fixture.write_text("\n".join(records) + "\n")
-
+    def test_dry_run_intercepts_write_vault_note_call(self, isolated_home):
+        """The above-threshold fixture reaches the write recorder in dry-run mode."""
+        fixture = _FIXTURES / "long-session-above-threshold.jsonl"
         result = _run_cli(
             "--jsonl", str(fixture),
-            "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
+            "--cwd", _CWD,
             "--dry-run",
             "--json",
             env_extra={"HOME": str(isolated_home), "_REAL_VAULT_GUARD": "1"},
@@ -252,90 +232,58 @@ class TestReplayCliCaptureAlgorithm:
         )
 
 
-# -------------------- TestReplayCliSessionEnd --------------------
+_BELOW_THRESHOLD = [
+    ("long-session-truncated.jsonl", _CWD, "1"),
+    ("short-session-14msg-truncated.jsonl", _CWD, "1"),
+    ("short-session-5msg-truncated.jsonl", _CWD, "0"),
+    ("worktree-deleted-a.jsonl", _CWD + "--issue-a", "2"),
+    ("worktree-deleted-b.jsonl", _CWD + "--issue-b", "2"),
+]
+
 
 class TestReplayCliSessionEnd:
-    """
-    Current-state regression guard for the 3 H1/H2 sessionend-mode fixtures.
-
-    All 3 truncated fixtures produce SKIPPED_BELOW_THRESHOLD because head/tail
-    truncation drops most user-type records (preserves metadata, not density).
-    The post-F1 xfail-strict design from the original spec was dropped:
-    F1's "final-flush re-read" can't recover messages from a fixture that's
-    already a frozen snapshot. The current-state tests serve as the regression
-    guard; #125 will revisit if its F1 fix changes how fixtures behave.
-    """
-
-    @pytest.mark.parametrize("fixture,expected_msgs", [
-        ("d63cc484-3min-14msg.jsonl", "1"),
-        ("6fa4f267-2min-5msg.jsonl", "0"),
-        ("d2cc7e46-long-617min.jsonl", "1"),
-    ])
+    @pytest.mark.parametrize("fixture,cwd,expected_msgs", _BELOW_THRESHOLD)
     def test_sessionend_fixture_skipped_below_threshold(
-        self, isolated_home, fixture, expected_msgs
+        self, isolated_home, fixture, cwd, expected_msgs
     ):
-        result = _run_cli(
-            "--jsonl", str(_FIXTURES / fixture),
-            "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
-            "--json",
-            env_extra={"HOME": str(isolated_home), "_REAL_VAULT_GUARD": "1"},
-        )
-        assert result.returncode == 0, f"stderr: {result.stderr}"
+        result = _run_cli("--jsonl", str(_FIXTURES / fixture), "--cwd", cwd, "--json")
+        assert result.returncode == 0, result.stderr
         out = json.loads(result.stdout)
-        assert out["outcome"] == "SKIPPED_BELOW_THRESHOLD", (
-            f"expected SKIPPED_BELOW_THRESHOLD, got {out['outcome']!r}. "
-            f"hook_log_line: {out.get('hook_log_line')!r}"
-        )
+        assert out["outcome"] == "SKIPPED_BELOW_THRESHOLD", out
         assert out["msgs"] == expected_msgs
+        assert out["vault_writes"] == []
+
+    def test_sessionend_fixture_above_threshold(self, isolated_home):
+        fixture = _FIXTURES / "long-session-above-threshold.jsonl"
+        result = _run_cli("--jsonl", str(fixture), "--cwd", _CWD, "--json")
+        assert result.returncode == 0, result.stderr
+        out = json.loads(result.stdout)
+        assert out["outcome"] == "OK_RAW_NOTE_ONLY", out
+        assert out["msgs"] == "3"
+        assert float(out["dur"]) == 1841
+        assert len(out["vault_writes"]) == 1
+        path, _ = out["vault_writes"][0]
+        assert list((isolated_home / "vault" / "sessions").glob("*.md")) == [Path(path)]
 
 
-# -------------------- TestReplayCliReaper --------------------
-
-# The 5 truncated fixtures all produce SKIPPED_BELOW_THRESHOLD because head+tail
-# truncation drops message density below min_messages=3.  d2cc7e46-long-617min-full
-# is a density-preserving subset of the same source (lines 0..66 + last, tool_result
-# bodies scrubbed, attachment blobs stubbed) that retains 3 real user-text messages
-# and the full 1841-minute duration — so the reaper reaches the write path (REAPED_OK).
-# That case provides the only coverage of the reaper success path in this suite.
 REAPER_FIXTURES = [
-    # REAPED_OK: above-threshold subset of d2cc7e46 source (3 user msgs, 1841 min)
-    ("d2cc7e46-long-617min-full.jsonl", "REAPED_OK"),
-    # SKIPPED_BELOW_THRESHOLD: truncated fixtures, all below min_messages threshold
-    ("d2cc7e46-long-617min.jsonl", "SKIPPED_BELOW_THRESHOLD"),
-    ("d63cc484-3min-14msg.jsonl", "SKIPPED_BELOW_THRESHOLD"),
-    ("6fa4f267-2min-5msg.jsonl", "SKIPPED_BELOW_THRESHOLD"),
+    ("long-session-above-threshold.jsonl", _CWD, "REAPED_OK"),
+    *((name, cwd, "SKIPPED_BELOW_THRESHOLD") for name, cwd, _ in _BELOW_THRESHOLD),
 ]
 
 
 class TestReplayCliReaper:
-    """
-    F3 (#125): --mode reaper plumbing smoke tests.
-    Verifies exit 0, JSON output, and correct outcome field per fixture.
-    """
-
-    @pytest.mark.parametrize("fixture_name,expected_event", REAPER_FIXTURES)
-    def test_replay_cli_reaper_mode(self, isolated_home, fixture_name, expected_event):
-        """Drive replay-sessionend.py in reaper mode against each fixture."""
+    @pytest.mark.parametrize("fixture_name,cwd,expected_event", REAPER_FIXTURES)
+    def test_replay_cli_reaper_mode(self, isolated_home, fixture_name, cwd, expected_event):
         fixture = _FIXTURES / fixture_name
         assert fixture.exists()
-
         result = _run_cli(
-            "--jsonl", str(fixture),
-            "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
-            "--mode", "reaper",
-            "--dry-run",
-            "--json",
-            env_extra={"HOME": str(isolated_home), "_REAL_VAULT_GUARD": "1"},
+            "--jsonl", str(fixture), "--cwd", cwd, "--mode", "reaper", "--dry-run", "--json",
         )
-        assert result.returncode == 0, f"stderr: {result.stderr}"
-        out_lines = [ln for ln in result.stdout.strip().splitlines() if ln.startswith("{")]
-        assert out_lines, f"no JSON line in stdout: {result.stdout!r}"
-        outcome = json.loads(out_lines[-1])
-        # The reaper mode emits its own outcome shape — check that the expected
-        # event appears either as the outcome key or anywhere in the dict string.
-        assert expected_event in str(outcome), (
-            f"expected {expected_event!r} in reaper output; got: {outcome!r}"
-        )
+        assert result.returncode == 0, result.stderr
+        out = json.loads(result.stdout)
+        assert out["outcome"] == expected_event, out
+        assert out["reaped"] == (1 if expected_event == "REAPED_OK" else 0)
 
 
 # -------------------- TestFixtureIntegrity --------------------
@@ -354,10 +302,45 @@ class TestFixtureIntegrity:
             msgs = read_transcript(str(fixture))
             meta = extract_session_metadata(msgs, "/fake/cwd")
             assert isinstance(msgs, list), f"{fixture.name}: read_transcript returned non-list"
+            assert len(msgs) == len(fixture.read_bytes().splitlines()) > 0, fixture.name
             assert "session_start" in meta or "duration_minutes" in meta, \
                 f"{fixture.name}: metadata missing session_start/duration_minutes"
             assert fixture.stat().st_size <= 102_400, \
                 f"{fixture.name} is {fixture.stat().st_size} bytes (>100 KB cap)"
+
+
+class TestSyntheticCorpus:
+    def test_generator_is_byte_identical(self, tmp_path):
+        result = subprocess.run(
+            [sys.executable, str(_FIXTURES / "generate.py"), "--out", str(tmp_path)],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        committed = {p.name for p in _FIXTURES.glob("*.jsonl")}
+        assert {p.name for p in tmp_path.glob("*.jsonl")} == committed
+        for name in committed:
+            assert (tmp_path / name).read_bytes() == (_FIXTURES / name).read_bytes(), name
+
+    def test_no_home_paths_in_corpus(self):
+        files = [*sorted(_FIXTURES.glob("*.jsonl")), _FIXTURES / "README.md"]
+        assert len(files) == 7
+        total_bytes = 0
+        for path in files:
+            data = path.read_bytes()
+            total_bytes += len(data)
+            assert _home_path_hits(data.decode("utf-8")) == [], path.name
+        assert total_bytes > 0
+
+    @pytest.mark.parametrize("text,expected", [
+        ("/Users/alice/x", ["/Users/alice"]),
+        ("/home/alice/x", ["/home/alice"]),
+        ("-Users-alice-dev-proj", ["-Users-alice"]),
+        (r"C:\Users\alice\x", [r"C:\Users\alice"]),
+        (r"c:\\Users\\alice\\x", [r"c:\\Users\\alice"]),
+        ("/workspace/obsidian-brain", []),
+    ])
+    def test_home_path_detector_catches_each_form(self, text, expected):
+        assert _home_path_hits(text) == expected
 
 
 # -------------------- TestReaperSessionsFolderDefault (N10) --------------------
@@ -387,11 +370,11 @@ class TestReaperSessionsFolderDefault:
         # _permission_canary to succeed).
         (isolated_home / "vault" / "claude-sessions").mkdir(parents=True, exist_ok=True)
 
-        fixture = _FIXTURES / "d2cc7e46-long-617min-full.jsonl"
+        fixture = _FIXTURES / "long-session-above-threshold.jsonl"
 
         result = _run_cli(
             "--jsonl", str(fixture),
-            "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
+            "--cwd", _CWD,
             "--mode", "reaper",
             "--dry-run",
             "--json",
@@ -434,7 +417,7 @@ def test_replay_resets_checkout_watermark(isolated_home, monkeypatch):
         return original_read(candidate)
     monkeypatch.setattr(reaper, "_read_watermark", read_watermark)
     result = replay.main([
-        "--jsonl", str(_FIXTURES / "d2cc7e46-long-617min-full.jsonl"),
+        "--jsonl", str(_FIXTURES / "long-session-above-threshold.jsonl"),
         "--cwd", cwd, "--mode", "reaper", "--dry-run", "--json",
     ])
     assert result == 0

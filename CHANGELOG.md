@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The SessionEnd replay tests use a synthetic corpus (#541). `tests/fixtures/sessionend-replay/generate.py` writes six transcripts from fixed ids, timestamps and filler text, and `tests/fixtures/dropped-sessions/`, which was cut from real sessions, is gone. Each new file gives the same replay outcome and message count as the one it replaces. `TestSyntheticCorpus` checks that the generator reproduces the committed bytes and that no fixture holds a home-directory path. Real session ids and the real home path in other test data are replaced with neutral ones. The #124 manual script's three reaper cases expected exit 2 from before the reaper shipped; they now expect exit 0 and `SKIPPED_BELOW_THRESHOLD`, so the script passes 6/6.
+
 ## [3.12.0] - 2026-11-28
 
 ### Added
