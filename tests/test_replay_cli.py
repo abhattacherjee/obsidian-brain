@@ -34,9 +34,30 @@ replay = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(replay)  # type: ignore[union-attr]
 
 
+# One path separator: "/", JSON-escaped "\\/", backslashes (single or escaped), or "%2F".
+_SEP = r"(?:\\*/|\\+|%2[Ff])"
+_HOME_PATH_RE = re.compile(
+    rf"(?:[A-Za-z]:)?{_SEP}(?:users|home){_SEP}[\w.-]+|-(?:users|home)-[\w.]+",
+    re.IGNORECASE,
+)
+
+
 def _home_path_hits(text: str) -> list[str]:
-    # Windows paths can appear literally in Markdown or escaped in a JSON string.
-    return re.findall(r"(?:/(?:Users|home)/|[A-Za-z]:\\+Users\\+)[\w.-]+|-Users-[\w.]+", text)
+    """Home-directory paths in raw text: POSIX, Windows, JSON-escaped, URL-encoded, slugs."""
+    return _HOME_PATH_RE.findall(text)
+
+
+def _json_strings(value):
+    """Yield every string in a decoded JSON value (dict keys and values, lists)."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _json_strings(k)
+            yield from _json_strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _json_strings(v)
 
 
 @pytest.fixture
@@ -284,6 +305,8 @@ class TestReplayCliReaper:
         out = json.loads(result.stdout)
         assert out["outcome"] == expected_event, out
         assert out["reaped"] == (1 if expected_event == "REAPED_OK" else 0)
+        if expected_event == "REAPED_OK":
+            assert list((isolated_home / "vault").rglob("*.md")) == []
 
 
 # -------------------- TestFixtureIntegrity --------------------
@@ -328,8 +351,37 @@ class TestSyntheticCorpus:
         for path in files:
             data = path.read_bytes()
             total_bytes += len(data)
-            assert _home_path_hits(data.decode("utf-8")) == [], path.name
+            text = data.decode("utf-8")
+            assert _home_path_hits(text) == [], path.name
+            if path.suffix == ".jsonl":
+                # Decode each line so JSON escapes cannot hide a path.
+                for n, line in enumerate(text.splitlines(), 1):
+                    for string in _json_strings(json.loads(line)):
+                        assert _home_path_hits(string) == [], f"{path.name}:{n}"
         assert total_bytes > 0
+
+    def test_truncation_marker_matches_capture_script(self, tmp_path):
+        capture_path = _REPO_ROOT / "scripts" / "dev-test" / "capture-jsonl-fixture.py"
+        spec = importlib.util.spec_from_file_location("capture_jsonl_marker", capture_path)
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)  # type: ignore[union-attr]
+        # Marker built by the capture script's real code path.
+        rows = [{"type": "user", "n": i} for i in range(5)]
+        real = [r for r in capture._build_truncated(rows, 1, 1, 5, 100)
+                if r.get("type") == "truncated"]
+        assert len(real) == 1
+        real_keys = set(real[0])
+        for path in sorted(_FIXTURES.glob("*-truncated.jsonl")):
+            raw = path.read_bytes()
+            records = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+            markers = [r for r in records if r.get("type") == "truncated"]
+            assert len(markers) == 1, path.name
+            marker = markers[0]
+            assert set(marker) == real_keys, path.name
+            assert isinstance(marker["original_records"], int), path.name
+            assert marker["original_records"] > len(records), path.name
+            assert isinstance(marker["original_bytes"], int), path.name
+            assert marker["original_bytes"] > len(raw), path.name
 
     @pytest.mark.parametrize("text,expected", [
         ("/Users/alice/x", ["/Users/alice"]),
@@ -337,7 +389,19 @@ class TestSyntheticCorpus:
         ("-Users-alice-dev-proj", ["-Users-alice"]),
         (r"C:\Users\alice\x", [r"C:\Users\alice"]),
         (r"c:\\Users\\alice\\x", [r"c:\\Users\\alice"]),
+        ("/users/bob", ["/users/bob"]),
+        ("-users-bob-x", ["-users-bob"]),
+        ("-home-bob-dev", ["-home-bob"]),
+        (r"\/home\/alice\/private", [r"\/home\/alice"]),
+        (r"\/Users\/alice\/x", [r"\/Users\/alice"]),
+        ("%2FUsers%2Fbob", ["%2FUsers%2Fbob"]),
+        ("%2fhome%2fbob", ["%2fhome%2fbob"]),
+        (r"c:\users\alice\private", [r"c:\users\alice"]),
+        ("C:/Users/bob", ["C:/Users/bob"]),
+        ("D:/home/bob", ["D:/home/bob"]),
         ("/workspace/obsidian-brain", []),
+        ("/workspace/obsidian-brain--issue-a", []),
+        ("users and home", []),
     ])
     def test_home_path_detector_catches_each_form(self, text, expected):
         assert _home_path_hits(text) == expected
