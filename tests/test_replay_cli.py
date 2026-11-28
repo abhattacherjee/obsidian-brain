@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
@@ -45,7 +46,15 @@ _HOME_PATH_RE = re.compile(
 
 def _home_path_hits(text: str) -> list[str]:
     """Home-directory paths in raw text: POSIX, Windows, JSON-escaped, URL-encoded, slugs."""
-    return _HOME_PATH_RE.findall(text)
+    hits = _HOME_PATH_RE.findall(text)
+    # Also scan the percent-decoded text (catches "%2FUsers%2F%61lice"). A decoded hit
+    # that is just the decoded form of a raw hit is the same path, so skip it.
+    seen = {urllib.parse.unquote(h) for h in hits} | set(hits)
+    for hit in _HOME_PATH_RE.findall(urllib.parse.unquote(text)):
+        if hit not in seen:
+            seen.add(hit)
+            hits.append(hit)
+    return hits
 
 
 def _json_strings(value):
@@ -377,6 +386,10 @@ class TestSyntheticCorpus:
             "short-session-14msg-truncated.jsonl",
             "short-session-5msg-truncated.jsonl",
         }
+        built_keys = set(next(
+            r for r in capture._build_truncated(
+                [{"type": "user", "n": i} for i in range(5)], 1, 1, 5, 100)
+            if r.get("type") == "truncated"))
         for name in sorted(names):
             raw = (_FIXTURES / name).read_bytes()
             records = [json.loads(ln.decode("utf-8")) for ln in raw.split(b"\n") if ln]
@@ -386,6 +399,11 @@ class TestSyntheticCorpus:
             assert markers[0]["original_records"] > len(records), name
             assert type(markers[0]["original_bytes"]) is int, name
             assert markers[0]["original_bytes"] > len(raw), name
+            assert set(markers[0]) == built_keys, name
+            stamp = markers[0]["captured_at"]
+            assert isinstance(stamp, str), name
+            assert datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").strftime(
+                "%Y-%m-%dT%H:%M:%SZ") == stamp, name
         rows = [{"type": "user", "n": i} for i in range(5)]
         built = [r for r in capture._build_truncated(rows, 1, 1, 5, 100)
                  if r.get("type") == "truncated"]
@@ -417,6 +435,8 @@ class TestSyntheticCorpus:
         (r"C%3A%5CUsers%5Cbob", [r"C%3A%5CUsers%5Cbob"]),
         (r"c%3a%5chome%5cbob", [r"c%3a%5chome%5cbob"]),
         ("D:/home/bob", ["D:/home/bob"]),
+        ("%2FUsers%2F%61lice", ["/Users/alice"]),
+        ("%2Fhome%2F%62ob", ["/home/bob"]),
         ("/workspace/obsidian-brain", []),
         ("/workspace/obsidian-brain--issue-a", []),
         ("users and home", []),
