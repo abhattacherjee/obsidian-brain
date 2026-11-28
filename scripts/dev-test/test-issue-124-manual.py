@@ -19,16 +19,16 @@ from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _REPLAY = _REPO_ROOT / "scripts" / "dev-test" / "replay-sessionend.py"
-_FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "dropped-sessions"
+_FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "sessionend-replay"
+_CWD = "/workspace/obsidian-brain"
 
 _GREEN = "\033[32m"
 _RED = "\033[31m"
 _RESET = "\033[0m"
 
 
-def _make_isolated_home() -> Path:
-    home = Path(tempfile.mkdtemp(prefix="ob-124-"))
-    (home / ".claude").mkdir()
+def _make_isolated_home(home: Path) -> Path:
+    (home / ".claude").mkdir(parents=True)
     (home / "vault" / "sessions").mkdir(parents=True)
     config = {
         "vault_path": str(home / "vault"),
@@ -41,12 +41,12 @@ def _make_isolated_home() -> Path:
     return home
 
 
-def _run(home: Path, fixture: str, mode: str) -> subprocess.CompletedProcess:
+def _run(home: Path, fixture: str, mode: str, cwd: str) -> subprocess.CompletedProcess:
+    flags = ["--dry-run"] if mode == "reaper" else []
     return subprocess.run(
         [sys.executable, str(_REPLAY),
          "--jsonl", str(_FIXTURES / fixture),
-         "--cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
-         "--mode", mode, "--json"],
+         "--cwd", cwd, "--mode", mode, "--json", *flags],
         capture_output=True, text=True,
         env={**os.environ, "HOME": str(home), "_REAL_VAULT_GUARD": "1"},
         cwd=str(_REPO_ROOT),
@@ -54,21 +54,22 @@ def _run(home: Path, fixture: str, mode: str) -> subprocess.CompletedProcess:
 
 
 CASES = [
-    ("d63cc484-3min-14msg.jsonl", "sessionend", 0, "SKIPPED_BELOW_THRESHOLD"),
-    ("6fa4f267-2min-5msg.jsonl", "sessionend", 0, "SKIPPED_BELOW_THRESHOLD"),
-    ("d2cc7e46-long-617min.jsonl", "sessionend", 0, "SKIPPED_BELOW_THRESHOLD"),
-    ("d2cc7e46-long-617min.jsonl", "reaper", 2, None),
-    ("87b15f72-worktree-deleted.jsonl", "reaper", 2, None),
-    ("7c71d4da-worktree-deleted.jsonl", "reaper", 2, None),
+    ("short-session-14msg-truncated.jsonl", "sessionend", _CWD, 0, "SKIPPED_BELOW_THRESHOLD"),
+    ("short-session-5msg-truncated.jsonl", "sessionend", _CWD, 0, "SKIPPED_BELOW_THRESHOLD"),
+    ("long-session-truncated.jsonl", "sessionend", _CWD, 0, "SKIPPED_BELOW_THRESHOLD"),
+    ("long-session-truncated.jsonl", "reaper", _CWD, 0, "SKIPPED_BELOW_THRESHOLD"),
+    ("worktree-deleted-a.jsonl", "reaper", _CWD + "--issue-a", 0, "SKIPPED_BELOW_THRESHOLD"),
+    ("worktree-deleted-b.jsonl", "reaper", _CWD + "--issue-b", 0, "SKIPPED_BELOW_THRESHOLD"),
 ]
 
 
 def main() -> int:
-    home = _make_isolated_home()
+    sandbox = Path(tempfile.mkdtemp(prefix="ob-124-"))
     try:
         failures = 0
-        for fixture, mode, expected_rc, expected_outcome in CASES:
-            result = _run(home, fixture, mode)
+        for fixture, mode, cwd, expected_rc, expected_outcome in CASES:
+            home = _make_isolated_home(sandbox / mode / fixture)
+            result = _run(home, fixture, mode, cwd)
             rc_ok = result.returncode == expected_rc
             outcome_ok = True
             parse_error = None
@@ -96,7 +97,7 @@ def main() -> int:
         print(f"\n{len(CASES) - failures}/{len(CASES)} passed")
         return 0 if failures == 0 else 1
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(sandbox, ignore_errors=True)
 
 
 if __name__ == "__main__":

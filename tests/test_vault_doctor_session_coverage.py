@@ -251,8 +251,8 @@ def _mock_replay_result(outcome: str, vault_writes=None, detail: str = ""):
 class TestGapDetected:
     def test_gap_above_threshold_emits_one_issue(self, sc_env):
         """JSONL above thresholds, no session note → 1 issue."""
-        sid = "d2cc7e46-9778-41be-bebb-8fb22a491204"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        sid = "00000000-0000-4000-8000-000000000101"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         _write_jsonl(sc_env["projects"], "-Users-proj", sid, cwd, n_user=5, duration_minutes=10)
 
         issues = _scan(sc_env)
@@ -267,7 +267,7 @@ class TestGapDetected:
     def test_expected_basename_matches_make_filename_formula(self, sc_env):
         """Expected basename in note_path matches _make_filename output."""
         sid = "aaaabbbb-1234-5678-9abc-def012345678"
-        cwd = "/Users/abhishek/dev/claude_workspace/my-project"
+        cwd = "/Users/dev/workspace/my-project"
         _write_jsonl(sc_env["projects"], "-proj", sid, cwd, n_user=5, duration_minutes=5)
 
         issues = _scan(sc_env)
@@ -733,8 +733,8 @@ class TestProjectFilter:
         """project="obsidian-brain" excludes JSONLs from other project dirs."""
         sid_ob = "proj-filter-ob-0001"
         sid_other = "proj-filter-other-0002"
-        cwd_ob = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
-        cwd_other = "/Users/abhishek/dev/other-project"
+        cwd_ob = "/Users/dev/workspace/obsidian-brain"
+        cwd_other = "/Users/dev/dev/other-project"
 
         _write_jsonl(sc_env["projects"], "-ob", sid_ob, cwd_ob, n_user=5, duration_minutes=10)
         _write_jsonl(sc_env["projects"], "-other", sid_other, cwd_other, n_user=5, duration_minutes=10)
@@ -750,7 +750,7 @@ class TestProjectFilter:
 
     def test_project_filter_counted_in_summary(self, sc_env, capsys):
         sid_other = "proj-filter-count-0003"
-        cwd_other = "/Users/abhishek/dev/other-project"
+        cwd_other = "/Users/dev/dev/other-project"
         _write_jsonl(sc_env["projects"], "-other", sid_other, cwd_other, n_user=5, duration_minutes=10)
 
         _scan(sc_env, project="does-not-exist")
@@ -822,7 +822,7 @@ class TestCwdDerivation:
             lines.append(json.dumps({
                 "type": "user",
                 "timestamp": f"2026-04-24T10:{i * 3:02d}:00.000Z",
-                "cwd": "/Users/abhishek/dev/real-project",
+                "cwd": "/Users/dev/dev/real-project",
                 "message": {"role": "user", "content": f"msg {i}"},
             }))
         jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -830,7 +830,7 @@ class TestCwdDerivation:
         issues = _scan(sc_env)
         assert len(issues) == 1
         assert issues[0].project == "real-project"
-        assert issues[0].extra["cwd"] == "/Users/abhishek/dev/real-project"
+        assert issues[0].extra["cwd"] == "/Users/dev/dev/real-project"
 
 
 # ---------------------------------------------------------------------------
@@ -1425,12 +1425,12 @@ class TestApplyRealReplay:
         monkeypatch.setenv("_REAL_VAULT_GUARD", "1")
 
         sid = "real-replay-sid-0001"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         # Stage the JSONL inside the redirected ~/.claude/projects so the
         # hook's transcript-containment check passes without re-staging.
         _write_jsonl(
             sc_env["projects"],
-            "-Users-abhishek-dev-claude_workspace-obsidian-brain",
+            "-Users-dev-workspace-obsidian-brain",
             sid, cwd, n_user=5, duration_minutes=10,
         )
 
@@ -1545,7 +1545,7 @@ class TestCLIE2E:
     def test_gap_causes_exit_1(self, sc_env):
         """JSONL above thresholds, no note → exit 1, 1 issue, signal_class session-coverage-gap."""
         sid = "cli-e2e-gap-sid-0001"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         _write_jsonl(sc_env["projects"], "-ob", sid, cwd, n_user=5, duration_minutes=10)
 
         r = self._run(sc_env)
@@ -1565,7 +1565,7 @@ class TestCLIE2E:
         """--strict + referenced JSONL → top-level signal_class still session-coverage-gap,
         reason in the issue starts with FAIL:."""
         sid = "cli-e2e-strict-sid-0002"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         _write_jsonl(sc_env["projects"], "-ob", sid, cwd, n_user=5, duration_minutes=10)
         _write_insight(sc_env["insights"], "2026-04-24-insight-cccc.md", source_session=sid)
 
@@ -1583,7 +1583,7 @@ class TestCLIE2E:
     def test_reconstruct_flag_marks_issue_resolvable(self, sc_env):
         """--reconstruct (scan-only, no --apply) → issues[0].unresolved is False."""
         sid = "cli-e2e-reconstruct-sid-0003"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         _write_jsonl(sc_env["projects"], "-ob", sid, cwd, n_user=5, duration_minutes=10)
 
         r = self._run(sc_env, "--reconstruct")
@@ -1601,7 +1601,7 @@ class TestCLIE2E:
     def test_covered_note_no_issue(self, sc_env):
         """JSONL + matching session note → exit 0."""
         sid = "cli-e2e-covered-sid-0003"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         date = "2026-04-24"
         basename = _make_filename(date, "obsidian-brain", sid)
 
@@ -1647,7 +1647,7 @@ class TestCLIE2E:
         confidence 0.9 and must SURVIVE the filter (reported, exit 1) —
         otherwise --min-confidence silently nullifies --reconstruct."""
         sid = "cli-e2e-minconf-reconstruct-0001"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         _write_jsonl(sc_env["projects"], "-ob", sid, cwd, n_user=5, duration_minutes=10)
 
         r = self._run(sc_env, "--reconstruct", "--min-confidence", "0.5")
@@ -1664,7 +1664,7 @@ class TestCLIE2E:
         """Without --reconstruct the gap is unresolved (confidence 0.0) and
         --min-confidence 0.5 drops it: qualified clean line, exit 0."""
         sid = "cli-e2e-minconf-noreconstruct-0002"
-        cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
+        cwd = "/Users/dev/workspace/obsidian-brain"
         _write_jsonl(sc_env["projects"], "-ob", sid, cwd, n_user=5, duration_minutes=10)
 
         r = self._run(sc_env, "--min-confidence", "0.5")

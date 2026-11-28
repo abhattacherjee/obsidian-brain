@@ -279,7 +279,7 @@ def _make_above_threshold_jsonl(path: Path, sid: str, n_user_msgs: int = 5, cwd:
 def test_reaper_writes_above_threshold_orphan(reaper_env):
     from hooks.obsidian_session_reaper import _reap_orphaned_sessions
 
-    sid = "d2cc7e46-9778-41be-bebb-8fb22a491204"
+    sid = "00000000-0000-4000-8000-000000000101"
     jsonl = reaper_env["project_jsonl_dir"] / f"{sid}.jsonl"
     _make_above_threshold_jsonl(jsonl, sid, n_user_msgs=5, cwd=reaper_env["cwd"])
 
@@ -375,7 +375,7 @@ def test_reaper_uses_canonical_project_name_not_worktree_variant(reaper_env, mon
 def test_reaper_skips_already_written(reaper_env):
     from hooks.obsidian_session_reaper import _reap_orphaned_sessions
 
-    sid = "d2cc7e46-9778-41be-bebb-8fb22a491204"
+    sid = "00000000-0000-4000-8000-000000000101"
     sid_short = sid[:8]
     jsonl = reaper_env["project_jsonl_dir"] / f"{sid}.jsonl"
     _make_above_threshold_jsonl(jsonl, sid, n_user_msgs=5, cwd=reaper_env["cwd"])
@@ -423,7 +423,7 @@ def _make_below_threshold_jsonl(path: Path, sid: str, cwd=None):
 def test_reaper_skips_below_threshold(reaper_env):
     from hooks.obsidian_session_reaper import _reap_orphaned_sessions
 
-    sid = "d63cc484-5ceb-483a-a0a7-b3ec9020ac50"
+    sid = "00000000-0000-4000-8000-000000000102"
     jsonl = reaper_env["project_jsonl_dir"] / f"{sid}.jsonl"
     _make_below_threshold_jsonl(jsonl, sid, cwd=reaper_env["cwd"])
 

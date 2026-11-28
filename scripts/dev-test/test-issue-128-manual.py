@@ -195,7 +195,7 @@ print("  1.1  pruned_foreign in stats")
 db = fresh_db("p11")
 ok = write_note("claude-sessions/2026-01-01-good-aaaa.md", {"type": "claude-session", "session_id": "s-good", "project": "p", "date": "2026-01-01"})
 insert_note_row(db, str(ok), ok.stat().st_mtime)
-for i, foreign_root in enumerate(["/private/tmp/x", "/private/tmp/x", "/var/folders/y", "/Users/abhishek/old-vault", "/Users/abhishek/old-vault"]):
+for i, foreign_root in enumerate(["/private/tmp/x", "/private/tmp/x", "/var/folders/y", "/Users/dev/old-vault", "/Users/dev/old-vault"]):
     insert_note_row(db, f"{foreign_root}/note-{i}.md", time.time(), "claude-session")
 stats = reindex(db)
 pf = stats.get("pruned_foreign", {})
@@ -234,8 +234,8 @@ real_note = write_note(
 )
 insert_note_row(db, str(real_note), real_note.stat().st_mtime)
 insert_access(db, str(real_note))  # canonical, will survive
-insert_access(db, "/Users/abhishek/old-vault/orphan.md")  # orphan, will be pruned via Step 1+3
-insert_note_row(db, "/Users/abhishek/old-vault/orphan.md", time.time())
+insert_access(db, "/Users/dev/old-vault/orphan.md")  # orphan, will be pruned via Step 1+3
+insert_note_row(db, "/Users/dev/old-vault/orphan.md", time.time())
 audit_dir = HOME_FIX / ".claude" / "obsidian-brain"
 before_logs = set(audit_dir.glob("reindex-prune-*.log"))
 reindex(db)
@@ -260,7 +260,7 @@ canonical_note = write_note(
 insert_note_row(db, str(canonical_note), canonical_note.stat().st_mtime)
 # Inject 50 canonical orphan rows + 1 non-absolute drift row deeply embedded.
 for i in range(50):
-    insert_access(db, f"/Users/abhishek/old/orphan-{i}.md")
+    insert_access(db, f"/Users/dev/old/orphan-{i}.md")
 insert_access(db, "relative/drift.md")  # non-absolute → should abort prune
 import io
 import contextlib
@@ -313,7 +313,7 @@ try:
     conn.execute("ALTER TABLE notes RENAME TO notes_legacy_test")
     conn.execute("CREATE TABLE notes (path TEXT PRIMARY KEY, type TEXT, project TEXT, date TEXT, mtime REAL, importance REAL)")
     conn.execute("INSERT INTO access_log (note_path, timestamp, context_type, project) VALUES (?, ?, 'search', 'p')",
-                 ("/Users/abhishek/something.md", time.time()))
+                 ("/Users/dev/something.md", time.time()))
     conn.commit()
 finally:
     conn.close()
@@ -410,7 +410,7 @@ print("Phase 2 — real-vault checks (read-only + dry-run)")
 print()
 
 real_db_path = Path(REAL_HOME) / ".claude" / "obsidian-brain-vault.db"
-real_vault = Path("/Users/abhishek/obsidian/claude-code-vault")
+real_vault = Path(REAL_HOME) / "obsidian" / "claude-code-vault"
 
 # 2.1 — 4 crash-recovered notes from 2026-04-30 are indexed
 print("  2.1  4 crash-recovered notes are indexed")
