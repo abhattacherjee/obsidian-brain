@@ -5,7 +5,7 @@ Usage:
     python3 scripts/dev-test/test-issue-125-manual.py
 
 Sets up a self-contained $TMPDIR/issue-125-fixture/ with sentinel-checked
-vault, fake ~/.claude/projects/<slug>/ containing the dropped-session
+vault, fake ~/.claude/projects/<slug>/ containing the synthetic replay
 corpus, runs the reaper, asserts the expected outcomes, then re-invokes
 the reaper to verify watermark advancement.
 """
@@ -54,8 +54,8 @@ def main():
     # The reaper resolves the JSONL dir from the exact cwd encoding (#432),
     # so pass a cwd whose current encoding is project_slug.
     project_name = "obsidian-brain"
-    project_cwd = "/Users/abhishek/dev/claude_workspace/obsidian-brain"
-    project_slug = "-Users-abhishek-dev-claude-workspace-obsidian-brain"
+    project_cwd = "/workspace/obsidian-brain"
+    project_slug = project_cwd.replace("/", "-")
     project_dir = home / ".claude" / "projects" / project_slug
     project_dir.mkdir(parents=True)
     (home / ".claude" / "obsidian-brain").mkdir(parents=True, mode=0o700)
@@ -80,25 +80,25 @@ def main():
     os.chmod(config_path, 0o600)
 
     # Fixture corpus: one above-threshold (full), two below-threshold
-    fixtures = REPO_ROOT / "tests" / "fixtures" / "dropped-sessions"
+    fixtures = REPO_ROOT / "tests" / "fixtures" / "sessionend-replay"
 
-    # Above-threshold: d2cc7e46-long-617min-full.jsonl (3 user msgs, 1841 min)
-    above_src = fixtures / "d2cc7e46-long-617min-full.jsonl"
+    # Above-threshold: long-session-above-threshold.jsonl (3 user msgs, 1841 min)
+    above_src = fixtures / "long-session-above-threshold.jsonl"
     above_first = json.loads(above_src.read_text().splitlines()[0])
     above_sid = above_first.get("sessionId") or above_first.get("session_id")
     above_dst = project_dir / f"{above_sid}.jsonl"
     shutil.copy(above_src, above_dst)
     print(f"  above-threshold: {above_src.name} -> {above_dst.name}")
 
-    # Below-threshold (msg count): d63cc484-3min-14msg.jsonl (1 user msg)
-    below_src1 = fixtures / "d63cc484-3min-14msg.jsonl"
+    # Below-threshold (msg count): short-session-14msg-truncated.jsonl (1 user msg)
+    below_src1 = fixtures / "short-session-14msg-truncated.jsonl"
     below_first1 = json.loads(below_src1.read_text().splitlines()[0])
     below_sid1 = below_first1.get("sessionId") or below_first1.get("session_id")
     shutil.copy(below_src1, project_dir / f"{below_sid1}.jsonl")
     print(f"  below-threshold: {below_src1.name} -> {below_sid1}.jsonl")
 
-    # Below-threshold (msg count): 6fa4f267-2min-5msg.jsonl (0 user msgs)
-    below_src2 = fixtures / "6fa4f267-2min-5msg.jsonl"
+    # Below-threshold (msg count): short-session-5msg-truncated.jsonl (0 user msgs)
+    below_src2 = fixtures / "short-session-5msg-truncated.jsonl"
     below_first2 = json.loads(below_src2.read_text().splitlines()[0])
     below_sid2 = below_first2.get("sessionId") or below_first2.get("session_id")
     shutil.copy(below_src2, project_dir / f"{below_sid2}.jsonl")
@@ -128,7 +128,7 @@ def main():
         print(f"  outcome = {out}")
 
         # A1: above-threshold session was reaped
-        _assert(out.reaped >= 1, "at least 1 reaped (d2cc7e46-full)")
+        _assert(out.reaped >= 1, "at least 1 reaped (long-session-above-threshold)")
 
         # A2: both below-threshold sessions skipped
         _assert(out.skipped_below_threshold >= 2,

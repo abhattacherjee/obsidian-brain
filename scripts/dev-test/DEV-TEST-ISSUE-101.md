@@ -169,7 +169,7 @@ bottom for any deviations.
           return max(_c, key=lambda _p: ([int(_n) for _n in _p.split("/")[-2].split(".")], _p), default="hooks")
       sys.path.insert(0, _ob_hooks())
       import obsidian_utils
-      v = "/Users/abhishek/path/to/your/vault"  # edit
+      v = "/Users/you/path/to/your/vault"  # edit
       print(obsidian_utils.is_resumed_session(v, "claude-sessions", "'$SID'", cwd=os.getcwd()))
       ' # → True
       ```

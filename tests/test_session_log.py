@@ -99,7 +99,7 @@ def test_build_note_reconstructed_adds_frontmatter_flag():
     from obsidian_session_log import _build_note
     metadata = {"project": "obsidian-brain", "duration_minutes": 30}
     body = "Some body content."
-    note = _build_note("d2cc7e46-9778-41be-bebb-8fb22a491204",
+    note = _build_note("00000000-0000-4000-8000-000000000101",
                        metadata, body, resumed=False, reconstructed=True)
     assert "reconstructed: true" in note
 
@@ -107,7 +107,7 @@ def test_build_note_reconstructed_adds_frontmatter_flag():
 def test_build_note_reconstructed_adds_tag():
     from obsidian_session_log import _build_note
     metadata = {"project": "obsidian-brain", "duration_minutes": 30}
-    note = _build_note("d2cc7e46-9778-41be-bebb-8fb22a491204",
+    note = _build_note("00000000-0000-4000-8000-000000000101",
                        metadata, "body", resumed=False, reconstructed=True)
     assert "claude/reconstructed" in note
 
@@ -115,7 +115,7 @@ def test_build_note_reconstructed_adds_tag():
 def test_build_note_reconstructed_adds_banner():
     from obsidian_session_log import _build_note
     metadata = {"project": "obsidian-brain", "duration_minutes": 30}
-    note = _build_note("d2cc7e46-9778-41be-bebb-8fb22a491204",
+    note = _build_note("00000000-0000-4000-8000-000000000101",
                        metadata, "body", resumed=False, reconstructed=True)
     assert "Reconstructed by SessionStart reaper" in note
     assert "SIGKILL" in note or "did not fire" in note
@@ -125,7 +125,7 @@ def test_build_note_default_no_reconstructed_signals():
     """reconstructed=False (default) must not add any reaper signals."""
     from obsidian_session_log import _build_note
     metadata = {"project": "obsidian-brain", "duration_minutes": 30}
-    note = _build_note("d2cc7e46-9778-41be-bebb-8fb22a491204",
+    note = _build_note("00000000-0000-4000-8000-000000000101",
                        metadata, "body", resumed=False)
     assert "reconstructed: true" not in note
     assert "claude/reconstructed" not in note

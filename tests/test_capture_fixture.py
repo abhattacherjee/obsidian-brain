@@ -12,7 +12,8 @@ capture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(capture)  # type: ignore[union-attr]
 
 
-def _write_synthetic_jsonl(path: Path, n_records: int, body_bytes_per_record: int = 1024) -> None:
+def _write_synthetic_jsonl(path: Path, n_records: int, body_bytes_per_record: int = 1024,
+                           cwd: str = "/Users/dev/workspace/obsidian-brain") -> None:
     """Generate an oversize JSONL with `n_records` user/assistant message records."""
     lines = []
     for i in range(n_records):
@@ -20,7 +21,7 @@ def _write_synthetic_jsonl(path: Path, n_records: int, body_bytes_per_record: in
             "type": "user" if i % 2 == 0 else "assistant",
             "uuid": f"00000000-0000-0000-0000-{i:012d}",
             "timestamp": f"2026-05-01T00:{i % 60:02d}:00.000Z",
-            "cwd": "/Users/abhishek/dev/claude_workspace/obsidian-brain",
+            "cwd": cwd,
             "message": {"role": "user", "content": "x" * body_bytes_per_record},
         }))
     path.write_text("\n".join(lines) + "\n")
@@ -82,13 +83,19 @@ def test_small_source_passthrough(tmp_path):
 def test_rename_cwd_rewrites_every_record(tmp_path):
     src = tmp_path / "src.jsonl"
     out = tmp_path / "out.jsonl"
-    _write_synthetic_jsonl(src, n_records=10, body_bytes_per_record=64)
+    _write_synthetic_jsonl(src, n_records=10, body_bytes_per_record=64,
+                           cwd="/workspace/original-project")
     rc = capture.main([
         "--source", str(src), "--out", str(out),
-        "--rename-cwd", "/Users/abhishek/dev/claude_workspace/obsidian-brain",
+        "--rename-cwd", "/workspace/obsidian-brain",
     ])
     assert rc == 0
     lines = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
+    src_with_cwd = sum(
+        1 for l in src.read_text().splitlines() if l.strip() and "cwd" in json.loads(l)
+    )
     cwds = [r["cwd"] for r in lines if "cwd" in r]
     assert cwds, "expected at least one record with cwd"
-    assert all(c == "/Users/abhishek/dev/claude_workspace/obsidian-brain" for c in cwds)
+    assert len(cwds) == src_with_cwd, "rewrite dropped cwd from a record"
+    assert all(c == "/workspace/obsidian-brain" for c in cwds)
+    assert not any("original-project" in c for c in cwds)
