@@ -140,8 +140,10 @@ Parse the JSON output from Step 3. Extract:
 - `inserted` — total notes indexed
 - `skipped` — sum of `unchanged` + `malformed` (kept for backward compatibility; do not report this alone — it conflates a healthy outcome with a real one)
 - `unchanged` — notes whose mtime matched the index; nothing to do, the healthy common case
-- `malformed` — notes whose frontmatter failed to parse (true total, not capped): dropped from the index if never indexed before, or, if already indexed, left at its last-good indexed content
+- `malformed` — uncapped count of files whose frontmatter failed to parse or that could not be read (reason `unreadable`, for example a file deleted mid-sync). Previously indexed files keep their last-good content. New files with these errors remain unindexed.
 - `malformed_files` — list of `{"file": <sanitized basename>, "reason": <classifier>}`, capped (currently 20 entries) even when `malformed` is larger
+- `unreadable_dirs` — folders that could not be listed because of a permission or I/O error. The sync kept their previously indexed notes.
+- `unreadable_dir_names` — their vault-relative paths, capped at 20 entries.
 - `foreign_deleted` — rows dropped because their path is outside every scanned folder (non-destructive mode only)
 - `folders` — list of `{"name", "exists"}` for each folder scanned
 - `excluded` — notes skipped on purpose because their type is never indexed (the wiki's own `index.md` and `log-*.md` files, typed `claude-wiki-index`, #383); not a problem
@@ -162,9 +164,11 @@ Present this report:
 > | claude-insight | `<count>` |
 > | ... | ... |
 >
-> Unchanged: `<unchanged>` file(s) already indexed (nothing to do). Malformed: `<malformed>` file(s) with frontmatter that failed to parse.
+> Unchanged: `<unchanged>` file(s) already indexed (nothing to do). Malformed: `<malformed>` file(s) could not be read or had frontmatter that failed to parse.
 
-Add a line naming the scanned folders from `folders`, marking each one whose `exists` is false as "(missing — nothing indexed)". A missing `wiki_folder` usually means a typo in the config or that `/obsidian-setup` has not been re-run. If `excluded` is greater than 0, add: "Skipped `<excluded>` wiki index/log file(s) (not knowledge, never indexed)." If `foreign_deleted` is greater than 0, add: "Dropped `<foreign_deleted>` row(s) for notes outside the scanned folders (a folder was renamed or removed from the config, or old test data)." If `access_log_gc` is greater than 0, add: "Trimmed `<access_log_gc>` old access row(s) (kept the newest 1,000 per note)."
+Add a line naming the scanned folders from `folders`, marking each one whose `exists` is false as "(missing or inaccessible)". A missing `wiki_folder` usually means a typo in the config or that `/obsidian-setup` has not been re-run. If `excluded` is greater than 0, add: "Skipped `<excluded>` wiki index/log file(s) (not knowledge, never indexed)." If `foreign_deleted` is greater than 0, add: "Dropped `<foreign_deleted>` row(s) for notes outside the scanned folders (a folder was renamed or removed from the config, or old test data)." If `access_log_gc` is greater than 0, add: "Trimmed `<access_log_gc>` old access row(s) (kept the newest 1,000 per note)."
+
+If `unreadable_dirs` is greater than 0, add "Could not read `<unreadable_dirs>` folder(s): `<unreadable_dir_names joined>`." Join the names with ", " and append "(first 20 shown)" when the count exceeds the list length. In preserve mode, follow with "Their notes stayed in the index; fix the folder permissions and re-run." In full mode, follow with "Their notes are not in the index until you fix the folder permissions and re-run."
 
 Only include rows in the table for types that appear in `by_type` (omit zero-count types). Sort rows by count descending.
 
@@ -193,6 +197,6 @@ If both pruned counts are 0, replace the pruning line with `No orphan rows to pr
 
 > ⚠️ **Friston data cleared:** `access_log`, `themes`, and `theme_members` are now empty. Activation signal will rebuild as you use the vault.
 
-If `inserted` is 0 and `skipped` is 0, also tell the user:
+If `inserted`, `skipped`, and `unreadable_dirs` are all 0, also tell the user:
 
 > No notes found. Verify that the folders listed in `folders` (under `<VAULT>`) exist and contain markdown files.

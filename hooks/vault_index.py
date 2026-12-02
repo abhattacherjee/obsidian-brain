@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -761,12 +762,11 @@ def _delete_note(conn: sqlite3.Connection, rel_path: str) -> None:
         _update_term_df(conn, old_terms=old_terms, new_terms=set())
 
 
-# Cap on how many malformed-file entries `_sync` accumulates into
-# `stats["malformed_files"]` per pass, so a pathological vault (thousands of
-# broken notes) can't balloon the returned dict. Module-level (not
-# function-local) so tests can import it instead of hardcoding the value --
-# a hardcoded test constant and this cap could otherwise silently drift
-# apart. `stats["malformed"]` always reports the TRUE, uncapped count.
+# Cap on how many entries `_sync` puts in `stats["malformed_files"]` and in
+# `stats["unreadable_dir_names"]` per pass (each list capped on its own), so a
+# pathological vault can't balloon the returned dict. Module-level so tests
+# import it instead of hardcoding the value. The `malformed` and
+# `unreadable_dirs` counts are always the true, uncapped totals.
 _MALFORMED_FILES_CAP = 20
 
 # Note types written into indexed folders that are not knowledge: the LLM
@@ -833,7 +833,7 @@ def _classify_parse_failure(reason: str | None) -> str:
 
 def _sanitize_report_filename(name: str) -> str:
     """Replace every character outside `_SAFE_FILENAME_RE`'s allowlist, then
-    cap length, before a filename enters `_sync`'s `malformed_files` report.
+    cap length, before a path component enters `_sync`'s report.
 
     A filename is attacker-influenced content (filenames may legally
     contain newlines, backticks, and other arbitrary characters on most
@@ -852,6 +852,74 @@ def _sanitize_report_filename(name: str) -> str:
     return cleaned or "<unnamed>"
 
 
+def _record_malformed(stats: dict, path: Path, classifier: str) -> None:
+    """Count a file that failed to stat or parse.
+
+    Never pass the raw parse `reason` as ``classifier``: it can embed up to 60
+    chars of the note's own content (see `_classify_parse_failure`). Only a
+    stable classifier and a sanitized, capped basename enter the report.
+    """
+    stats["malformed"] += 1
+    stats["skipped"] += 1
+    if len(stats["malformed_files"]) < _MALFORMED_FILES_CAP:
+        stats["malformed_files"].append(
+            {"file": _sanitize_report_filename(path.name), "reason": classifier}
+        )
+
+
+def _list_md_files(root: Path) -> tuple[list[Path], list[Path]]:
+    """List Markdown paths under ``root`` and the paths that could not be inspected.
+
+    Returns ``(md_files, unreadable)``. Replaces ``Path.rglob``, which silently
+    skips a directory it cannot read, so ``_sync`` deleted every row under it
+    (#402). Hand-rolled on ``os.scandir`` rather than ``os.walk``, because
+    ``os.walk`` treats a subdirectory as a file when ``entry.is_dir()`` raises
+    and never reports it. A root that is gone (not found) returns nothing, so
+    its rows are still deleted; any other error marks the path unreadable and
+    ``_sync`` keeps the rows under it. Symlinked directories are not followed
+    and ``_rejected/`` is never descended, as with the old ``rglob`` listing.
+    """
+    try:
+        mode = os.stat(root).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return [], []
+    except OSError:
+        return [], [root]
+    if not stat.S_ISDIR(mode):
+        return [], []
+
+    md_files = []
+    unreadable = []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except (FileNotFoundError, NotADirectoryError):
+            if directory == root:
+                # The root existed at stat time but its scan could not finish.
+                unreadable.append(directory)
+            continue
+        except OSError:
+            unreadable.append(directory)
+            continue
+
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                unreadable.append(Path(entry.path))
+                continue
+            if is_dir:
+                if entry.name != "_rejected":  # #425: keep rejected captures out of search.
+                    pending.append(Path(entry.path))
+            elif entry.name.endswith(".md"):
+                md_files.append(Path(entry.path))
+
+    return sorted(md_files, key=str), unreadable
+
+
 def mtime_unchanged(file_mtime: float, indexed_mtime: float) -> bool:
     """True when a note's on-disk mtime matches its indexed one.
 
@@ -864,22 +932,20 @@ def mtime_unchanged(file_mtime: float, indexed_mtime: float) -> bool:
 
 
 def _sync(conn: sqlite3.Connection, vault_path: str, folders: list[str]) -> dict:
-    """Incremental sync: add new/changed files, remove deleted ones.
+    """Index new or changed notes and remove rows for deleted notes.
 
-    Returns {"inserted": N, "skipped": M, "deleted": D, "excluded": E,
-    "by_type": {...}}. ``excluded`` counts notes whose type is in
-    ``_UNINDEXED_TYPES`` (#383); they are never indexed.
-    ``skipped`` is the sum of two semantically distinct outcomes, also
-    reported separately: ``unchanged`` (mtime matched the index — nothing
-    to do, the healthy common case) and ``malformed`` (frontmatter failed
-    to parse — the note was dropped from the index, real data loss, or, if it
-    was already indexed, left at its last-good indexed content). A
-    40-line frontmatter-scan bound once hid 28 unparseable notes behind a
-    reassuring ``skipped: 2011`` for months because the two were conflated
-    (#277); splitting them, plus surfacing which files failed via
-    ``malformed_files`` (capped at 20 entries — ``malformed`` always
-    reports the TRUE count, uncapped), makes that kind of silent data loss
-    visible again.
+    Each listed file counts once toward ``inserted``, ``unchanged`` (matching
+    mtime), ``malformed``, or ``excluded`` (a type in ``_UNINDEXED_TYPES``).
+    ``skipped`` is the sum of ``unchanged`` and ``malformed``. Files that fail
+    to stat, read, or parse keep their last indexed content. ``malformed_files``
+    reports up to 20 sanitized basenames and reasons, including ``unreadable``
+    for a file that vanished between listing and stat.
+
+    An incomplete directory listing preserves indexed notes and their theme
+    memberships under that path, except for captures under ``_rejected``.
+    A missing root still allows deletion. ``unreadable_dirs`` counts distinct
+    paths that could not be inspected. ``unreadable_dir_names`` gives up to
+    20 sanitized vault-relative paths. Both failure counts are uncapped.
 
     Wraps the entire pass in BEGIN IMMEDIATE + commit/rollback so a mid-
     loop failure doesn't leave a half-applied transaction attached to
@@ -892,6 +958,7 @@ def _sync(conn: sqlite3.Connection, vault_path: str, folders: list[str]) -> dict
         "unchanged": 0,
         "malformed": 0,
         "malformed_files": [],
+        "unreadable_dir_names": [],
         "excluded": 0,
         "deleted": 0,
         "recomputed": 0,
@@ -900,16 +967,22 @@ def _sync(conn: sqlite3.Connection, vault_path: str, folders: list[str]) -> dict
 
     # Collect all .md files in target folders (keyed by absolute path)
     disk_files: dict[str, Path] = {}  # abs_path_str -> Path object
-    for folder in folders:
-        folder_path = vault / folder
-        if not folder_path.is_dir():
-            continue
-        for md_file in folder_path.rglob("*.md"):
-            # #425: notes rejected from the Captures pane live in _rejected/
-            # and must never come back into search (or the dedup pool).
-            if "_rejected" in md_file.relative_to(folder_path).parts:
-                continue
-            disk_files[str(md_file)] = md_file
+    scanned_roots = list(dict.fromkeys(vault / folder for folder in folders))
+    unreadable_paths: set[Path] = set()
+    for root in scanned_roots:
+        md_files, unreadable = _list_md_files(root)
+        disk_files.update((str(path), path) for path in md_files)
+        unreadable_paths.update(unreadable)
+
+    unreadable_dirs = sorted(unreadable_paths, key=str)
+    stats["unreadable_dirs"] = len(unreadable_dirs)
+    for directory in unreadable_dirs[:_MALFORMED_FILES_CAP]:
+        if _is_under(directory, vault):
+            parts = directory.relative_to(vault).parts or (".",)
+        else:
+            parts = (directory.name,)
+        name = "/".join(_sanitize_report_filename(part) for part in parts)
+        stats["unreadable_dir_names"].append(name)
 
     # Get indexed files
     indexed = {
@@ -919,36 +992,36 @@ def _sync(conn: sqlite3.Connection, vault_path: str, folders: list[str]) -> dict
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        # Delete removed files (only if they belong to a scanned folder).
-        # Use Path.is_relative_to() rather than str.startswith() so that
-        # sibling folders with a shared prefix (e.g. 'claude-sessions-archive'
-        # vs 'claude-sessions') are not treated as nested.
-        scanned_roots = [vault / f for f in folders]
-        for abs_path_str in list(indexed.keys()):
-            if abs_path_str not in disk_files:
-                indexed_path = Path(abs_path_str)
-                if any(
-                    _is_under(indexed_path, root) for root in scanned_roots
-                ):
-                    # A relocation may finish after rglob's listing but before
-                    # the indexed-path snapshot. Keep a row whose file is now
-                    # present even though the stale listing missed it. Files
-                    # under _rejected/ are left out of disk_files on purpose,
-                    # so they never qualify.
-                    if os.path.exists(abs_path_str) and not any(
-                        "_rejected" in indexed_path.relative_to(root).parts
-                        for root in scanned_roots if _is_under(indexed_path, root)
-                    ):
-                        continue
-                    _delete_note(conn, abs_path_str)
-                    stats["deleted"] += 1
+        for abs_path_str in indexed:
+            if abs_path_str in disk_files:
+                continue
+            indexed_path = Path(abs_path_str)
+            # _is_under (Path.is_relative_to), never str.startswith: sibling
+            # folders with a shared prefix ('claude-sessions-archive' vs
+            # 'claude-sessions') must not count as nested.
+            relative_paths = [
+                indexed_path.relative_to(root)
+                for root in scanned_roots if _is_under(indexed_path, root)
+            ]
+            if not relative_paths:
+                continue
+            rejected = any("_rejected" in path.parts for path in relative_paths)
+            if not rejected and any(_is_under(indexed_path, directory) for directory in unreadable_dirs):
+                continue
+            # A relocation can finish between the listing and the indexed-path
+            # snapshot. Rejected captures are deliberately absent from the listing.
+            if os.path.exists(abs_path_str) and not rejected:
+                continue
+            _delete_note(conn, abs_path_str)
+            stats["deleted"] += 1
 
         # Insert/update files
         for abs_path_str, abs_path in disk_files.items():
             try:
                 st = abs_path.stat()
             except OSError:
-                continue  # File deleted/moved between rglob and stat
+                _record_malformed(stats, abs_path, "unreadable")
+                continue
             file_mtime = st.st_mtime
             file_size = st.st_size
 
@@ -960,20 +1033,7 @@ def _sync(conn: sqlite3.Connection, vault_path: str, folders: list[str]) -> dict
 
             parsed, reason = _parse_note_detailed(str(abs_path))
             if parsed is None:
-                stats["malformed"] += 1
-                stats["skipped"] += 1
-                if len(stats["malformed_files"]) < _MALFORMED_FILES_CAP:
-                    # Never store the raw `reason` here -- it can embed up
-                    # to 60 chars of the note's own content (see
-                    # _classify_parse_failure's docstring). Only the
-                    # stable classifier and a sanitized/capped filename
-                    # enter this aggregated report.
-                    stats["malformed_files"].append(
-                        {
-                            "file": _sanitize_report_filename(abs_path.name),
-                            "reason": _classify_parse_failure(reason),
-                        }
-                    )
+                _record_malformed(stats, abs_path, _classify_parse_failure(reason))
                 continue
 
             if parsed.get("type") in _UNINDEXED_TYPES:
@@ -1015,6 +1075,13 @@ def _sync(conn: sqlite3.Connection, vault_path: str, folders: list[str]) -> dict
             pass
         raise
     return stats
+
+
+def _report_unreadable_dirs(stats: dict) -> None:
+    if stats["unreadable_dirs"]:
+        names = ", ".join(stats["unreadable_dir_names"])
+        print(f"[vault-index] {stats['unreadable_dirs']} folder(s) could not be read: {names}",
+              file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -1066,7 +1133,8 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
                 _ensure_theme_indexes(conn)
                 if _needs_body_migration(conn):
                     raise sqlite3.DatabaseError("body column missing after rebuild")
-            _sync(conn, vault_path, folders)
+            stats = _sync(conn, vault_path, folders)
+            _report_unreadable_dirs(stats)
             _gc_access_log_if_needed(conn)
         finally:
             conn.close()
@@ -1088,7 +1156,8 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
             if _needs_tfidf_vector_migration(conn):
                 _add_tfidf_vector_column(conn)
             _ensure_theme_indexes(conn)
-            _sync(conn, vault_path, folders)
+            stats = _sync(conn, vault_path, folders)
+            _report_unreadable_dirs(stats)
         finally:
             conn.close()
 
@@ -1544,7 +1613,8 @@ def rebuild_index(
     or when the derivable tables need a clean-slate rebuild.
 
     Returns ``{"inserted": N, "skipped": M, "unchanged": U, "malformed": F,
-    "malformed_files": [...], "excluded": E, "deleted": D, "by_type": {...}}``
+    "malformed_files": [...], "unreadable_dirs": Ndirs, "unreadable_dir_names": [...],
+    "excluded": E, "deleted": D, "recomputed": R, "by_type": {...}}``
     (every ``_sync`` stat; ``skipped == unchanged + malformed``) plus, in
     non-destructive mode, ``"foreign_deleted"`` (rows dropped because their
     path is outside every scanned folder), ``"preserved": {...}`` and

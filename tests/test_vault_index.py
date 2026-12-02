@@ -823,6 +823,7 @@ class TestRebuildIndex:
         # Preserve mode must carry all three contract groups
         assert set(preserve_stats) >= {
             "inserted", "skipped", "by_type",
+            "unreadable_dirs", "unreadable_dir_names",
             "preserved", "pruned_orphans", "backfilled",
         }
         assert set(preserve_stats["preserved"]) == {
@@ -836,7 +837,10 @@ class TestRebuildIndex:
             str(tmp_vault), ["claude-sessions"], db_path=db_path, full=True
         )
         # Full mode must carry only the base contract, not preservation keys
-        assert set(full_stats) >= {"inserted", "skipped", "by_type", "backfilled"}
+        assert set(full_stats) >= {
+            "inserted", "skipped", "by_type", "backfilled",
+            "unreadable_dirs", "unreadable_dir_names",
+        }
         assert "preserved" not in full_stats
         assert "pruned_orphans" not in full_stats
 
@@ -2034,9 +2038,7 @@ class TestEdgeCases:
 
 
 def test_sync_stale_listing_keeps_note_moved_before_index_snapshot(tmp_vault, tmp_path, monkeypatch):
-    """A real move after rglob's snapshot must not be pruned by that stale listing."""
-    from pathlib import Path
-
+    """A real move after the directory snapshot must survive that stale listing."""
     import capture_state
     import note_placement
 
@@ -2057,19 +2059,19 @@ def test_sync_stale_listing_keeps_note_moved_before_index_snapshot(tmp_vault, tm
         )
         conn.commit()
         before = dict(conn.execute("SELECT rowid, * FROM notes").fetchone())
-        real_rglob = Path.rglob
+        real_list = vault_index._list_md_files
         moved = []
 
-        def stale_rglob(path, pattern):
-            listing = list(real_rglob(path, pattern))
-            assert listing == [old]
+        def stale_listing(root):
+            listing = real_list(root)
+            assert listing == ([old], [])
             # Finish the move while _sync still holds a pre-move file listing,
             # before it reads the index and takes its own write transaction.
             assert note_placement.relocate(config, old, new, db) == new
             moved.append(new)
-            return iter(listing)
+            return listing
 
-        monkeypatch.setattr(Path, "rglob", stale_rglob)
+        monkeypatch.setattr(vault_index, "_list_md_files", stale_listing)
         stats = vault_index._sync(conn, str(tmp_vault), ["claude-insights"])
         assert moved == [new] and new.is_file() and not old.exists()
         assert stats["deleted"] == 0
