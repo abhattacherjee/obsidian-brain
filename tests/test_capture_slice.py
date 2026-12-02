@@ -92,6 +92,26 @@ def test_render_scrubs_secrets_and_skips_meta(tmp_path):
     assert "ASSISTANT: running tests" in text and "TOOL Bash" in text
 
 
+def test_render_scrubs_before_cutting_long_text():
+    from capture_slice import _MAX_TEXT_PER_TURN
+    tail = "https://alice:" + "hunter2" + "pass@db.example.com/x"
+    # the per-turn cut lands inside the password
+    msg = "x" * (_MAX_TEXT_PER_TURN - len("https://alice:hunter2")) + tail
+    text, _ = render_slice_upto([_user(msg), _assistant(msg)])
+    assert "hunter2" not in text
+    assert "USER: " in text
+
+
+def test_render_scrubs_tool_detail_before_cutting():
+    # Read puts the whole file_path in the detail, so the 300-char TOOL cut is reachable
+    detail = "x" * (300 - len("TOOL Read: `https://alice:hunter2")) + "https://alice:" + "hunter2" + "pass@db.example.com/x"
+    row = {"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": detail}}]}}
+    text, _ = render_slice_upto([row])
+    assert "TOOL Read" in text
+    assert "hunter2" not in text
+
+
 def test_render_stops_at_a_row_boundary(tmp_path):
     rows = [_user("z" * 3000) for _ in range(100)]
     text, used = render_slice_upto(rows, max_chars=10_000)
