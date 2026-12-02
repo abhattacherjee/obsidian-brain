@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - `scrub_secrets()` now redacts credentials in a URL's userinfo (#481). `scheme://user:pass@host` becomes `scheme://[REDACTED]@host` for any scheme, so the scheme and host stay readable. This covers an empty user (`redis://:pass@host`) and a raw `@` in the user name or the password. Double quotes and characters that are not legal in a URL (such as `<`, `>`, `[`, `]`, `{`, `}`) end the match, so neighbouring JSON strings are not merged. A password that holds a raw `/`, `?`, `#` or a space is not redacted. Percent-encode it, as URLs require. URLs without a password (`ssh://git@host`, `https://host:8080/x`) and plain email addresses are unchanged. Hooks now scrub text before cutting it to length, so a secret split by the cut no longer escapes. This covers `capture_slice`, `build_raw_fallback`, the PreCompact snapshot, tool details and tool errors. Session notes now also scrub tool errors, which were written unscrubbed before.
 
+### Fixed
+- The index sync no longer deletes notes in a folder it cannot read (#402). Before, a folder with a permission or I/O error was skipped silently, and its notes were dropped from search along with their theme memberships. Now their rows stay. `/vault-reindex` names the folders it could not read, and the index prints one line on stderr when it meets one. A folder that no longer exists still loses its rows, as before. A directory named like a note (`x.md`) is no longer counted as a malformed note.
+- A file that disappears between the folder listing and its `stat()` is now counted under `malformed` with reason `unreadable` (#281). Before, it was counted nowhere, so the reindex totals did not add up.
+
 ## [3.12.1] - 2026-11-28
 
 ### Changed
