@@ -79,7 +79,7 @@ def _build_snapshot_body(
     )
     sections.append("Recent user messages:")
     for i, msg in enumerate(recent, 1):
-        snippet = scrub_secrets(msg[:300].replace("\n", " "))
+        snippet = scrub_secrets(msg)[:300].replace("\n", " ")
         sections.append(f"{i}. {snippet}")
     sections.append("")
 
@@ -118,11 +118,11 @@ def _build_snapshot_body(
     max_len = max(len(recent_users), len(recent_asst))
     for i in range(max_len):
         if i < len(recent_users):
-            clean = scrub_secrets(recent_users[i][:800].replace("\n", " "))
+            clean = scrub_secrets(recent_users[i])[:800].replace("\n", " ")
             sections.append(f"**User:** {clean}")
             sections.append("")
         if i < len(recent_asst):
-            clean = scrub_secrets(recent_asst[i][:800].replace("\n", " "))
+            clean = scrub_secrets(recent_asst[i])[:800].replace("\n", " ")
             sections.append(f"**Assistant:** {clean}")
             sections.append("")
 

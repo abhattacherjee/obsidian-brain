@@ -4928,8 +4928,11 @@ Rate this session 1-10. 1-3: trivial (config, interrupted). 4-6: standard work. 
 _SECRET_PATTERNS = [
     # #481: credentials in URL userinfo (scheme://user:pass@host). The password
     # part is greedy up to the last '@' in the authority, so a raw '@' in the
-    # password cannot leak its tail. Userinfo with no ':' (ssh://git@host) stays.
-    (re.compile(r'(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]*://)[^\s/?#@:]*:[^\s/?#]*@'),
+    # password cannot leak its tail. A raw '@' is allowed in the user name too
+    # (urlsplit splits at the last '@'). Characters RFC 3986 never allows raw in
+    # userinfo, and both quote kinds, end the match so JSON strings stay apart.
+    # Userinfo with no ':' (ssh://git@host) stays.
+    (re.compile(r'([A-Za-z][A-Za-z0-9+.\-]{0,31}://)[^\s/?#:"\'`<>{}\[\]|\\^]*:[^\s/?#"\'`<>{}\[\]|\\^]*@'),
      r'\1[REDACTED]@'),
     (re.compile(r'gh[ps]_[A-Za-z0-9_]{36,}'), '[REDACTED:github-token]'),
     # #379: bare provider tokens — Anthropic/OpenAI keys, GitHub fine-grained PATs, Slack.
@@ -6025,7 +6028,7 @@ def extract_tool_uses(messages: list[dict]) -> list[dict]:
                 fp = inp.get("file_path", "")
                 detail = f"`{fp}`" if fp else ""
             elif name == "Bash":
-                cmd = inp.get("command", "")[:120]
+                cmd = scrub_secrets(inp.get("command", ""))[:120]
                 detail = f"`{cmd}`" if cmd else ""
             elif name == "Read":
                 fp = inp.get("file_path", "")
@@ -6034,13 +6037,13 @@ def extract_tool_uses(messages: list[dict]) -> list[dict]:
                 pattern = inp.get("pattern", "")
                 detail = f'pattern="{pattern}"' if pattern else ""
             elif name == "WebFetch":
-                url = inp.get("url", "")[:80]
+                url = scrub_secrets(inp.get("url", ""))[:80]
                 detail = url if url else ""
             elif name == "WebSearch":
-                query = inp.get("query", "")[:80]
+                query = scrub_secrets(inp.get("query", ""))[:80]
                 detail = f'"{query}"' if query else ""
             elif name == "Agent":
-                desc = inp.get("description", "")[:80]
+                desc = scrub_secrets(inp.get("description", ""))[:80]
                 detail = desc if desc else ""
             else:
                 detail = ""
@@ -6431,14 +6434,14 @@ def build_raw_fallback(
         turn = 0
         while turn < max_turns and (u_idx < len(user_msgs) or (assistant_msgs and a_idx < len(assistant_msgs))):
             if u_idx < len(user_msgs):
-                snippet = escape_wikilinks(scrub_secrets(user_msgs[u_idx][:1200].replace("\n", " ")))
+                snippet = escape_wikilinks(scrub_secrets(user_msgs[u_idx])[:1200].replace("\n", " "))
                 # Skip system noise (task notifications, command loading, etc.)
                 if not snippet.startswith("<task-notification>") and not snippet.startswith("Base directory for this skill:") and not snippet.startswith("<local-command"):
                     sections.append(f"**User:** {snippet}")
                     turn += 1
                 u_idx += 1
             if assistant_msgs and a_idx < len(assistant_msgs):
-                snippet = escape_wikilinks(scrub_secrets(assistant_msgs[a_idx][:1200].replace("\n", " ")))
+                snippet = escape_wikilinks(scrub_secrets(assistant_msgs[a_idx])[:1200].replace("\n", " "))
                 sections.append(f"**Assistant:** {snippet}")
                 a_idx += 1
                 turn += 1

@@ -195,11 +195,32 @@ class TestSecretScrubbing:
         ("HTTPS://bob:" + "pw12345@Example.com", "HTTPS://[REDACTED]@Example.com"),
         # raw '@' inside the password must not leak its tail
         ("mysql://root:" + "p@ss@w0rd@db:3306/app", "mysql://[REDACTED]@db:3306/app"),
+        # raw '@' in the user name: the last '@' ends the userinfo
+        ("https://alice@example.com:" + "demo@db.example.com",
+         "https://[REDACTED]@db.example.com"),
+        # quoted URL still redacts; the closing quote ends the match
+        ('psql "postgres://u:' + 'pw12345@h/db"', 'psql "postgres://[REDACTED]@h/db"'),
+        # '+' in the scheme
+        ("postgresql+psycopg2://u:" + "pw12345@h/db", "postgresql+psycopg2://[REDACTED]@h/db"),
+        # scheme glued to a digit still redacts
+        ("see 1https://u:" + "pw12345@h/x", "see 1https://[REDACTED]@h/x"),
+        # two URLs on one line
+        ("a https://u:" + "pw12345@h1/x and https://v:" + "pw67890@h2/y",
+         "a https://[REDACTED]@h1/x and https://[REDACTED]@h2/y"),
     ])
     def test_scrub_url_userinfo(self, url, expected):
         from obsidian_utils import scrub_secrets
         result = scrub_secrets(f"connect to {url} now")
         assert result == f"connect to {expected} now"
+
+    @pytest.mark.parametrize("text", ["a" * 200_000, "x://u:" + "a" * 200_000],
+                             ids=["letter-run", "scheme-then-long-password"])
+    def test_scrub_url_userinfo_is_linear_on_long_runs(self, text):
+        import time
+        from obsidian_utils import scrub_secrets
+        start = time.perf_counter()
+        scrub_secrets(text)
+        assert time.perf_counter() - start < 1.0
 
     @pytest.mark.parametrize("text", [
         "see https://db.example.com:5432/x?a=b#frag",
@@ -208,6 +229,9 @@ class TestSecretScrubbing:
         "git@github.com:org/repo.git",
         "https://host:8080/path@foo",
         "already https://[REDACTED]@db.example.com/x",
+        # JSON / quoted strings must not be merged into one match
+        '["https://host:8080","alice@example.com"]',
+        '{"u":"https://h:1","e":"a@b"}',
     ])
     def test_scrub_url_without_userinfo_unchanged(self, text):
         from obsidian_utils import scrub_secrets
@@ -216,6 +240,35 @@ class TestSecretScrubbing:
 
 class TestRawMessageToggle:
     """H2: log_raw_messages config controls conversation logging."""
+
+    @pytest.mark.parametrize("tool,key,pad", [
+        ("Bash", "command", 92),
+        ("WebFetch", "url", 52),
+        ("WebSearch", "query", 52),
+        ("Agent", "description", 52),
+    ])
+    def test_extract_tool_uses_scrubs_before_cutting(self, tool, key, pad):
+        from obsidian_utils import extract_tool_uses
+        value = "psql " + "x" * pad + " postgres://u:" + "hunter2pass@h/db"
+        entries = [{"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": tool, "input": {key: value}}]}}]
+        details = [t["detail"] for t in extract_tool_uses(entries)]
+        assert details and all("hunter2" not in d for d in details)
+
+    def test_build_raw_fallback_scrubs_before_cutting(self):
+        from obsidian_utils import build_raw_fallback
+        secret = "hunter2" + "pass"
+        tail = "https://alice:" + secret + "@db.example.com/x"
+        # the 1200-char cut lands inside the password
+        msg = "x" * (1200 - len("https://alice:hunter2")) + tail
+        result = build_raw_fallback(
+            [msg],
+            {"project": "test", "duration_minutes": 5},
+            assistant_msgs=["ok"],
+            config={"log_raw_messages": True},
+        )
+        assert "hunter2" not in result
+        assert "## Conversation (raw)" in result
 
     def test_build_raw_fallback_scrubs_secrets(self):
         from obsidian_utils import build_raw_fallback
