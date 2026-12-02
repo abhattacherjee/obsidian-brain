@@ -4926,6 +4926,11 @@ Rate this session 1-10. 1-3: trivial (config, interrupted). 4-6: standard work. 
 # ---------------------------------------------------------------------------
 
 _SECRET_PATTERNS = [
+    # #481: credentials in URL userinfo (scheme://user:pass@host). The password
+    # part is greedy up to the last '@' in the authority, so a raw '@' in the
+    # password cannot leak its tail. Userinfo with no ':' (ssh://git@host) stays.
+    (re.compile(r'(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]*://)[^\s/?#@:]*:[^\s/?#]*@'),
+     r'\1[REDACTED]@'),
     (re.compile(r'gh[ps]_[A-Za-z0-9_]{36,}'), '[REDACTED:github-token]'),
     # #379: bare provider tokens — Anthropic/OpenAI keys, GitHub fine-grained PATs, Slack.
     (re.compile(r'\bsk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,}'), '[REDACTED:api-key]'),

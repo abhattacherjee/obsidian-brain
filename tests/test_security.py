@@ -183,6 +183,36 @@ class TestSecretScrubbing:
         text = "the sk-learn task and a risk-averse plan"
         assert scrub_secrets(text) == text
 
+    # #481: credentials in URL userinfo (scheme://user:pass@host).
+    @pytest.mark.parametrize("url,expected", [
+        ("https://alice:" + "hunter2pass@db.example.com/x",
+         "https://[REDACTED]@db.example.com/x"),
+        ("postgres://u:" + "p4ssw0rdX@host:5432/db",
+         "postgres://[REDACTED]@host:5432/db"),
+        # empty user, as redis URLs write it
+        ("redis://:" + "s3cretpw@cache:6379/0", "redis://[REDACTED]@cache:6379/0"),
+        # uppercase scheme
+        ("HTTPS://bob:" + "pw12345@Example.com", "HTTPS://[REDACTED]@Example.com"),
+        # raw '@' inside the password must not leak its tail
+        ("mysql://root:" + "p@ss@w0rd@db:3306/app", "mysql://[REDACTED]@db:3306/app"),
+    ])
+    def test_scrub_url_userinfo(self, url, expected):
+        from obsidian_utils import scrub_secrets
+        result = scrub_secrets(f"connect to {url} now")
+        assert result == f"connect to {expected} now"
+
+    @pytest.mark.parametrize("text", [
+        "see https://db.example.com:5432/x?a=b#frag",
+        "mail alice@example.com about it",
+        "clone ssh://git@github.com/org/repo.git",
+        "git@github.com:org/repo.git",
+        "https://host:8080/path@foo",
+        "already https://[REDACTED]@db.example.com/x",
+    ])
+    def test_scrub_url_without_userinfo_unchanged(self, text):
+        from obsidian_utils import scrub_secrets
+        assert scrub_secrets(text) == text
+
 
 class TestRawMessageToggle:
     """H2: log_raw_messages config controls conversation logging."""

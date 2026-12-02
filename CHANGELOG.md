@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `scrub_secrets()` now redacts credentials in a URL's userinfo (#481). `scheme://user:pass@host` becomes `scheme://[REDACTED]@host` for any scheme, so the scheme and host stay readable. This covers an empty user (`redis://:pass@host`) and a raw `@` inside the password. URLs without a password (`ssh://git@host`, `https://host:8080/x`) and plain email addresses are unchanged.
+
 ## [3.12.1] - 2026-11-28
 
 ### Changed
