@@ -142,7 +142,7 @@ Parse the JSON output from Step 3. Extract:
 - `unchanged` — notes whose mtime matched the index; nothing to do, the healthy common case
 - `malformed` — uncapped count of files whose frontmatter failed to parse or that could not be read (reason `unreadable`, for example a file deleted mid-sync). Previously indexed files keep their last-good content. New files with these errors remain unindexed.
 - `malformed_files` — list of `{"file": <sanitized basename>, "reason": <classifier>}`, capped (currently 20 entries) even when `malformed` is larger
-- `unreadable_dirs` — folders that could not be listed because of a permission or I/O error. The sync kept their previously indexed notes.
+- `unreadable_dirs` — folders that could not be listed because of a permission or I/O error. In preserve mode the sync kept their indexed notes; in full mode the index was wiped first, so their notes are not indexed.
 - `unreadable_dir_names` — their vault-relative paths, capped at 20 entries.
 - `foreign_deleted` — rows dropped because their path is outside every scanned folder (non-destructive mode only)
 - `folders` — list of `{"name", "exists"}` for each folder scanned
