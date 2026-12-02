@@ -4320,7 +4320,7 @@ def _extract_errors(messages: list[dict]) -> list[str]:
             if block.get("type") == "tool_result" and block.get("is_error"):
                 err_content = block.get("content", "")
                 if isinstance(err_content, str) and err_content.strip():
-                    snippet = err_content.strip()[:200]
+                    snippet = scrub_secrets(err_content.strip())[:200]
                     if snippet not in errors:
                         errors.append(snippet)
     return errors
@@ -4932,7 +4932,7 @@ _SECRET_PATTERNS = [
     # (urlsplit splits at the last '@'). Characters RFC 3986 never allows raw in
     # userinfo, and both quote kinds, end the match so JSON strings stay apart.
     # Userinfo with no ':' (ssh://git@host) stays.
-    (re.compile(r'([A-Za-z][A-Za-z0-9+.\-]{0,31}://)[^\s/?#:"\'`<>{}\[\]|\\^]*:[^\s/?#"\'`<>{}\[\]|\\^]*@'),
+    (re.compile(r'(?<![A-Za-z0-9+.\-])([A-Za-z0-9+.\-]+://)[^\s/?#:"`<>{}\[\]|\\^]*:[^\s/?#"`<>{}\[\]|\\^]*@'),
      r'\1[REDACTED]@'),
     (re.compile(r'gh[ps]_[A-Za-z0-9_]{36,}'), '[REDACTED:github-token]'),
     # #379: bare provider tokens — Anthropic/OpenAI keys, GitHub fine-grained PATs, Slack.
@@ -6005,6 +6005,17 @@ def should_skip_session(
     return False
 
 
+def _scrubbed_text(value, limit: int) -> str:
+    """Scrub a transcript value, then cut it to ``limit`` chars.
+
+    Transcript input is not always a string (a list command, a null url), so
+    coerce first; ``re.sub`` would raise on a non-string. ``None`` becomes "".
+    """
+    if value is None:
+        return ""
+    return scrub_secrets(value if isinstance(value, str) else str(value))[:limit]
+
+
 def extract_tool_uses(messages: list[dict]) -> list[dict]:
     """Extract tool usage details from transcript for the raw fallback note.
 
@@ -6028,7 +6039,7 @@ def extract_tool_uses(messages: list[dict]) -> list[dict]:
                 fp = inp.get("file_path", "")
                 detail = f"`{fp}`" if fp else ""
             elif name == "Bash":
-                cmd = scrub_secrets(inp.get("command", ""))[:120]
+                cmd = _scrubbed_text(inp.get("command"), 120)
                 detail = f"`{cmd}`" if cmd else ""
             elif name == "Read":
                 fp = inp.get("file_path", "")
@@ -6037,13 +6048,13 @@ def extract_tool_uses(messages: list[dict]) -> list[dict]:
                 pattern = inp.get("pattern", "")
                 detail = f'pattern="{pattern}"' if pattern else ""
             elif name == "WebFetch":
-                url = scrub_secrets(inp.get("url", ""))[:80]
+                url = _scrubbed_text(inp.get("url"), 80)
                 detail = url if url else ""
             elif name == "WebSearch":
-                query = scrub_secrets(inp.get("query", ""))[:80]
+                query = _scrubbed_text(inp.get("query"), 80)
                 detail = f'"{query}"' if query else ""
             elif name == "Agent":
-                desc = scrub_secrets(inp.get("description", ""))[:80]
+                desc = _scrubbed_text(inp.get("description"), 80)
                 detail = desc if desc else ""
             else:
                 detail = ""

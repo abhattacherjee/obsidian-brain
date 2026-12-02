@@ -204,6 +204,13 @@ class TestSecretScrubbing:
         ("postgresql+psycopg2://u:" + "pw12345@h/db", "postgresql+psycopg2://[REDACTED]@h/db"),
         # scheme glued to a digit still redacts
         ("see 1https://u:" + "pw12345@h/x", "see 1https://[REDACTED]@h/x"),
+        # a long scheme is still one scheme
+        ("a" + "1" * 32 + "://u:" + "pw12345@host/x", "a" + "1" * 32 + "://[REDACTED]@host/x"),
+        # raw apostrophe is legal in userinfo
+        ("https://u:" + "pa'ss@host/x", "https://[REDACTED]@host/x"),
+        # two URLs in one whitespace-free token
+        ("https://u:" + "pw12345@h1/x,https://v:" + "pw67890@h2/y",
+         "https://[REDACTED]@h1/x,https://[REDACTED]@h2/y"),
         # two URLs on one line
         ("a https://u:" + "pw12345@h1/x and https://v:" + "pw67890@h2/y",
          "a https://[REDACTED]@h1/x and https://[REDACTED]@h2/y"),
@@ -213,8 +220,8 @@ class TestSecretScrubbing:
         result = scrub_secrets(f"connect to {url} now")
         assert result == f"connect to {expected} now"
 
-    @pytest.mark.parametrize("text", ["a" * 200_000, "x://u:" + "a" * 200_000],
-                             ids=["letter-run", "scheme-then-long-password"])
+    @pytest.mark.parametrize("text", ["a" * 200_000, "x://u:" + "a" * 200_000, "1" * 200_000 + "://"],
+                             ids=["letter-run", "scheme-then-long-password", "digit-run-scheme"])
     def test_scrub_url_userinfo_is_linear_on_long_runs(self, text):
         import time
         from obsidian_utils import scrub_secrets
@@ -253,7 +260,36 @@ class TestRawMessageToggle:
         entries = [{"type": "assistant", "message": {"role": "assistant", "content": [
             {"type": "tool_use", "name": tool, "input": {key: value}}]}}]
         details = [t["detail"] for t in extract_tool_uses(entries)]
-        assert details and all("hunter2" not in d for d in details)
+        assert details
+        for d in details:
+            assert "hunter2" not in d
+            # the detail keeps its non-secret text and shows the redaction
+            assert "psql" in d and "[REDACTED]" in d
+
+    @pytest.mark.parametrize("tool,key,value", [
+        ("Bash", "command", ["echo", "ok"]),
+        ("WebFetch", "url", None),
+        ("WebFetch", "url", 12345),
+        ("WebSearch", "query", {"q": "x"}),
+        ("Agent", "description", ["a", "b"]),
+    ], ids=["list-command", "none-url", "int-url", "dict-query", "list-desc"])
+    def test_extract_tool_uses_non_string_input_does_not_raise(self, tool, key, value):
+        from obsidian_utils import extract_tool_uses
+        entries = [{"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": tool, "input": {key: value}}]}}]
+        details = [t["detail"] for t in extract_tool_uses(entries)]
+        assert len(details) == 1 and isinstance(details[0], str)
+
+    def test_extract_errors_scrubs_before_cutting(self):
+        from capture_slice import render_slice_upto
+        from obsidian_utils import _extract_errors
+        err = "Error: " + "x" * 175 + " https://u:" + "hunter2" + "pass@h/db"
+        row = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "is_error": True, "content": err}]}}
+        errors = _extract_errors([row])
+        assert errors and all("hunter2" not in e for e in errors)
+        text, _ = render_slice_upto([row])
+        assert "ERROR:" in text and "hunter2" not in text
 
     def test_build_raw_fallback_scrubs_before_cutting(self):
         from obsidian_utils import build_raw_fallback
