@@ -214,6 +214,8 @@ def test_backup_success_keeps_credentials_away_from_the_notifier(env):
         if "snapshots" in argv or "stats" in argv:
             assert "--no-lock" in argv
     assert all(c["password"] == PASSWORD for c in calls)
+    # restic gets the pass-through keys and the credentials, nothing else from this process.
+    assert not [k for c in calls for k in c["env"] if k.startswith("OBSIDIAN_BRAIN_")]
 
     (notice,) = env.notices()
     argv = notice["argv"]
