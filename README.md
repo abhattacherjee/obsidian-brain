@@ -329,6 +329,8 @@ The four `lessons_*`/`project_repos` keys belong to the retro lessons rollup. `l
 
 `retro_autosave_metrics` (optional, not in the example above) is the absolute path of the metrics script `/retro --ship` reads to decide whether it may save without asking (#516). The default is `~/.claude/factory/metrics/scripts/factory-metrics.py`. Without that script, `/retro --ship` always asks.
 
+The factory digest keys are optional and not in the example above (#515). `factory_home` is the directory that holds `.claude/factory` (default `~`). `factory_metrics` is the absolute path of the script that prints `lanes --json` (default `~/.claude/factory/metrics/scripts/factory-metrics.py`). `factory_spend_cmd` is the command, as a list of strings, that prints spend with `--days 1 --json`; without it the spend line reads `unknown`. `factory_spend_baseline` is the spend baseline in US dollars a day; without it the spend line has no comparison. On a machine with no `~/.claude/factory`, `/standup` has no factory section. `scripts/install-factory-digest.sh` installs the twice-daily timer (07:10 and 18:10) that writes the digest note; run it from the main checkout, not a worktree.
+
 ### Environment Variables
 
 | Variable | Default | Description |

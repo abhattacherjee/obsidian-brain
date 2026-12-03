@@ -109,7 +109,7 @@ _CALL_SITES = {
     "error-log-252": "73826d66a0ed0992",
     "retro-454": "0d7838eddb509c3a",
     "standup-325": "6f7118d056ab2fb9",
-    "standup-582": "ff5167440d6540a7",
+    "standup-594": "ff5167440d6540a7",
     "vault-import-285": "e5970c453d34ab44",
     "vault-stats-238": "23f3b08de6fd2ebe",
 }
