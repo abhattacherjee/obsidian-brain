@@ -3,7 +3,7 @@
   "displayName": "Obsidian Brain",
   "version": "3.12.1",
   "tagline": "A Claude Code plugin that turns an Obsidian vault into a persistent brain across sessions — auto-logging, curated knowledge capture, snapshot-on-compact, and fast cross-project recall, all via direct filesystem writes.",
-  "lastUpdated": "2026-12-02",
+  "lastUpdated": "2026-12-03",
   "repository": "https://github.com/abhattacherjee/obsidian-brain",
   "defaultBranch": "main",
   "techStack": {
@@ -178,7 +178,7 @@
           "files": [
             "hooks/obsidian_context_snapshot.py"
           ],
-          "purpose": "PreCompact: uses the payload's transcript path before inherited Codex markers and skips Codex rollouts with SKIPPED_CODEX_HOST stderr telemetry. For Claude, saves a context snapshot before compression. Gates on snapshot_on_compact/snapshot_on_clear, scrubs secrets, and writes a snapshot note backlinked to its parent session. The body escapes [[ via escape_wikilinks; source_session_note names the parent by _first_seen_date(session_id), the date SessionEnd uses. Stderr-only telemetry (no hook-log line). Sets the capture flush flag so the next turn end runs a batch whatever the interval."
+          "purpose": "PreCompact: uses the payload's transcript path before inherited Codex markers and skips Codex rollouts with SKIPPED_CODEX_HOST stderr telemetry. For Claude, saves a context snapshot before compression. Gates on snapshot_on_compact/snapshot_on_clear, scrubs secrets, and writes a snapshot note backlinked to its parent session. The body escapes [[ via escape_wikilinks; source_session_note names the parent by _first_seen_date(session_id), the date SessionEnd uses. Records captured_at (ISO with UTC offset) from the same clock reading as date and the -snapshot-HHMMSS suffix, so the summariser can cut the transcript at capture time (#359). Stderr-only telemetry (no hook-log line). Sets the capture flush flag so the next turn end runs a batch whatever the interval."
         },
         {
           "id": "hook-session-reaper",
@@ -1702,7 +1702,7 @@
     {
       "id": "recall-deferred-summarize",
       "name": "/recall deferred summarization",
-      "description": "On demand, upgrade raw notes to AI summaries — the deferred half of the write-first pattern. upgrade_note_with_summary now uses 2 DB connections (down from 4): one for upsert+importance, one inside assign_to_theme which also computes and writes surprise in-transaction.",
+      "description": "On demand, upgrade raw notes to AI summaries — the deferred half of the write-first pattern. upgrade_note_with_summary now uses 2 DB connections (down from 4): one for upsert+importance, one inside assign_to_theme which also computes and writes surprise in-transaction. A snapshot is summarised only from transcript records at or before its capture time (captured_at, else the file name's local date and HHMMSS), cut before the 5 MB head+tail budget; with no capture time it uses its own raw messages (#359). Every upgraded note gets generated_at; a session note whose transcript covers more than one local date gets date_span and a closing line in ## Summary, and /recall's history table shows the span (#358). The summary generators catch only expected subprocess, open-item and parse errors; upgrade_batch isolates each note and each batched group, so a programming error surfaces as a per-note Failed: <Type> (#52).",
       "steps": [
         {
           "from": "sk-recall",

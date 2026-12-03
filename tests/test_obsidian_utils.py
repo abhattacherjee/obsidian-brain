@@ -3587,8 +3587,10 @@ class TestUpgradeBatchBatching:
             )
 
     def test_dedup_failure_does_not_fail_note(self, monkeypatch, tmp_path):
-        """Fix 2: if _dedup_summary_open_items raises, the note is still accepted
-        with the undeduped block_text — result is (text, None), NOT (None, 'missing_section')."""
+        """Fix 2: if _dedup_summary_open_items raises an expected error (ValueError),
+        the note is still accepted with the undeduped block_text — result is
+        (text, None), NOT (None, 'missing_section'). Since #52 an unexpected error
+        (RuntimeError, KeyError) propagates; see test_summarization_error_paths.py."""
         monkeypatch.setattr(obsidian_utils, "find_transcript_jsonl", lambda sid: None)
 
         prep1 = {
@@ -3624,7 +3626,7 @@ class TestUpgradeBatchBatching:
         monkeypatch.setattr(
             obsidian_utils,
             "_dedup_summary_open_items",
-            lambda block_text, existing_items: (_ for _ in ()).throw(RuntimeError("dedup boom")),
+            lambda block_text, existing_items: (_ for _ in ()).throw(ValueError("dedup boom")),
         )
 
         # Patch the import inside generate_summaries_batch so existing_items is non-empty.

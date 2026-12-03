@@ -369,7 +369,9 @@ For each note, check its size using `wc -l`. Apply the context:shield rule **per
 
 When multiple notes need sub-agent reads, spawn them in parallel (one sub-agent per note).
 
-From each note (whether read directly or via sub-agent), extract: project name (from frontmatter `project:` field), note type (`type:` field), date, title (first `# Heading`), summary (content of `## Summary` section), decisions (bullets from `## Key Decisions`), errors resolved (bullets from `## Errors Encountered`), open items (checkboxes from `## Open Questions / Next Steps`), and the filename (for wikilinks).
+From each note (whether read directly or via sub-agent), extract: project name (from frontmatter `project:` field), note type (`type:` field), date, title (first `# Heading`), summary (content of `## Summary` section), decisions (bullets from `## Key Decisions`), errors resolved (bullets from `## Errors Encountered`), open items (checkboxes from `## Open Questions / Next Steps`), the filename (for wikilinks), and `date_span` from the frontmatter when present.
+
+**Multi-day sessions (#358).** A session note is dated by the day the session started, but its summary covers the whole session. When a note has `date_span: "A to B"`, its summary may describe work from any day in that span. Wherever the standup shows that note's work, add `(session spans A to B)` after it. Never present it as work done only on the note's `date:`. When the range is a single day inside the span, say that the summary covers the whole span.
 
 **Also extract closed items for the "Closed This Period" section:** For each session note in the date range, get the file modification time as a YYYY-MM-DD string (in the local timezone, matching how `START_DATE` and `END_DATE` were calculated):
 

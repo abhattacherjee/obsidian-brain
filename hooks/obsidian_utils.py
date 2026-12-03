@@ -29,7 +29,8 @@ import tempfile
 import threading
 import time
 from typing import Optional
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from itertools import islice
 from pathlib import Path
 
 try:
@@ -4193,6 +4194,22 @@ def _parse_ts(ts_str: str) -> datetime.datetime | None:
     return None
 
 
+def _parse_ts_aware(ts: object) -> datetime.datetime | None:
+    """Parse a transcript timestamp, treating an omitted timezone as UTC."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(ts[:-1] + "+00:00" if ts.endswith("Z") else ts)
+    except ValueError:
+        try:
+            parsed = _parse_ts(ts)
+        except OverflowError:  # Epoch outside the platform's timestamp range.
+            return None
+    if parsed is not None and parsed.tzinfo is None:
+        return parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed
+
+
 def extract_session_metadata(messages: list[dict], cwd: str) -> dict:
     """Extract session metadata from transcript entries.
 
@@ -4677,7 +4694,7 @@ def generate_snapshot_summary(
                 continue
             print(f"[obsidian-brain] claude -p (snapshot) timed out at {attempt_timeout}s",
                   file=sys.stderr)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             last_reason = "haiku_subprocess_error"
             print(f"[obsidian-brain] claude -p (snapshot) error: {exc}", file=sys.stderr)
             break
@@ -4854,7 +4871,7 @@ Rate this session 1-10. 1-3: trivial (config, interrupted). 4-6: standard work. 
                 metadata.get("project", "unknown"),
                 max_sessions=10,
             )
-        except Exception as exc:
+        except (ImportError, OSError) as exc:
             print(f"[obsidian-brain] open item collection failed (non-fatal): {exc}", file=sys.stderr)
 
     if existing_items:
@@ -4913,7 +4930,7 @@ Rate this session 1-10. 1-3: trivial (config, interrupted). 4-6: standard work. 
                 print(f"[obsidian-brain] claude -p timed out at {attempt_timeout}s, retrying with {attempts[i+1]}s{stderr_snippet}", file=sys.stderr)
                 continue
             print(f"[obsidian-brain] claude -p timed out at {attempt_timeout}s, giving up{stderr_snippet}", file=sys.stderr)
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             last_reason = "haiku_subprocess_error"
             print(f"[obsidian-brain] claude -p error ({type(exc).__name__}): {exc}", file=sys.stderr)
             break  # unknown error, don't retry
@@ -5574,6 +5591,8 @@ def build_context_brief(
     most_recent_snaps: list[dict] = []
     for i, (fname, fpath, meta) in enumerate(session_files[:5]):
         date = meta.get('date', '')
+        if date_span := meta.get('date_span'):
+            date = f"{date} (spans {date_span})"
         title = meta.get('project', project)
         branch = meta.get('git_branch', '')
         # Format duration as readable time
@@ -6146,7 +6165,54 @@ def find_transcript_jsonl(session_id: str) -> Path | None:
     return None
 
 
-def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
+def _transcript_date_span(session_id: str) -> str | None:
+    """Return the local date range between the first and last dated records."""
+    def first_date(lines: Iterable[bytes]) -> datetime.date | None:
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(record, dict):
+                timestamp = _parse_ts_aware(record.get("timestamp"))
+                if timestamp is not None:
+                    return timestamp.astimezone().date()
+        return None
+
+    window = 256 * 1024
+    try:
+        path = find_transcript_jsonl(session_id)
+        if path is None:
+            return None
+        with path.open("rb") as transcript:
+            size = os.fstat(transcript.fileno()).st_size
+            head = transcript.read(window)
+            if size > window and not head.endswith(b"\n"):
+                head = head.rpartition(b"\n")[0]
+            first = first_date(head.splitlines())
+
+            tail_offset = max(0, size - window)
+            if tail_offset:
+                transcript.seek(tail_offset - 1)
+                tail_is_partial = transcript.read(1) != b"\n"
+            else:
+                transcript.seek(0)
+                tail_is_partial = False
+            tail = transcript.read(window)
+            if tail_is_partial:
+                tail = tail.partition(b"\n")[2]
+            last = first_date(reversed(tail.splitlines()))
+    except (OSError, ValueError, OverflowError):
+        return None
+
+    if first is not None and last is not None and first != last:
+        return f"{first.isoformat()} to {last.isoformat()}"
+    return None
+
+
+def parse_full_transcript(
+    jsonl_path: Path, max_bytes: int = 5_000_000, until: datetime.datetime | None = None,
+) -> dict:
     """Parse a Claude Code transcript JSONL WITHOUT the raw-note caps.
 
     Delegates to the canonical extract_user_messages / extract_assistant_messages /
@@ -6154,7 +6220,8 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
     with the SessionEnd write path. Never fails silently on data loss —
     the returned `warnings` list is the caller's signal for every hiccup.
 
-    Applies a hard byte budget. When the transcript exceeds max_bytes, it
+    With an aware `until`, stop at the first record dated after that instant.
+    Applies a hard byte budget to the readable range. When it exceeds max_bytes, it
     is sliced into head + tail halves of the budget; partial lines at the
     slice boundaries are detected (head not ending on \\n, tail not starting
     on \\n) and dropped explicitly with a warning.
@@ -6165,6 +6232,8 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
         - tool_uses: list[dict]   (same shape as extract_tool_uses output)
         - files_touched: list[str]
         - errors: list[str]
+        - first_ts, last_ts: aware ISO timestamps of the first and last dated
+          records retained, or None
         - truncated: bool          (True if byte budget kicked in)
         - warnings: list[str]      (visible issues the caller should surface)
         - raw_note_max_turns: int  (the RAW_NOTE_MAX_TURNS constant, for caller reference)
@@ -6179,7 +6248,8 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
         return {
             "user_msgs": [], "assistant_msgs": [], "tool_uses": [],
             "files_touched": [], "errors": [], "truncated": False,
-            "warnings": [warning],
+            "warnings": [*warnings, warning],
+            "first_ts": None, "last_ts": None,
             # Always include the shared cap + derived signal so /recall's
             # decision logic can key off one consistent schema regardless
             # of which branch ran. Empty transcripts cannot have truncated.
@@ -6195,31 +6265,38 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
     if size == 0:
         return _empty_result("Transcript file is empty (0 bytes).")
 
-    if size <= max_bytes:
-        try:
-            with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().splitlines()
-        except OSError as exc:
-            return _empty_result(f"Could not read transcript file: {exc}")
-    else:
-        # Slice head + tail of the byte budget. Boundary-safe: only drop a
-        # line when the slice actually cut it mid-record. If head_bytes
-        # ends on a newline, its last line is complete — keep it.
-        half = max_bytes // 2
-        # Guarantee head and tail do not overlap: tail starts at max(half, size - half).
-        tail_offset = max(half, size - half)
-        # Peek at the byte immediately before tail_offset to determine
-        # whether the tail slice started exactly at the beginning of a
-        # record. If that preceding byte is a newline, tail_offset lies at
-        # a record boundary and the first tail line is complete; otherwise
-        # the record was cut mid-line and the first tail line is partial.
-        # (Checking tail_text[0] == "\n" is wrong — a clean record boundary
-        # means the tail text starts with the first char of a record, not
-        # a newline.)
-        tail_starts_cleanly = False
-        try:
-            with open(jsonl_path, "rb") as fh:
+    try:
+        with open(jsonl_path, "rb") as fh:
+            if until is not None:
+                offset = 0
+                for line in fh:
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, RecursionError):
+                        record = None
+                    if isinstance(record, dict):
+                        timestamp = _parse_ts_aware(record.get("timestamp"))
+                        if timestamp is not None and timestamp > until:
+                            ignored = os.fstat(fh.fileno()).st_size - offset
+                            warnings.append(
+                                f"Transcript cut at snapshot capture time {until.isoformat()}: "
+                                f"{ignored} later bytes ignored."
+                            )
+                            break
+                    offset += len(line)
+                size = offset
+                fh.seek(0)
+
+            if size <= max_bytes:
+                data = fh.read(size if until is not None else -1)
+                lines = data.decode("utf-8", errors="replace").splitlines()
+            else:
+                truncated = True
+                half = max_bytes // 2
+                tail_offset = max(half, size - half)
                 head_bytes = fh.read(half)
+                # The preceding byte tells us whether the tail starts on a
+                # complete record, even when its own first byte is not a newline.
                 if tail_offset > 0:
                     fh.seek(tail_offset - 1)
                     prev_byte = fh.read(1)
@@ -6227,10 +6304,12 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
                 else:
                     tail_starts_cleanly = True
                 fh.seek(tail_offset)
-                tail_bytes = fh.read()
-        except OSError as exc:
-            return _empty_result(f"Could not slice transcript file: {exc}")
+                tail_bytes = fh.read(size - tail_offset if until is not None else -1)
+    except OSError as exc:
+        operation = "slice" if size > max_bytes else "read"
+        return _empty_result(f"Could not {operation} transcript file: {exc}")
 
+    if truncated:
         head_text = head_bytes.decode("utf-8", errors="replace")
         tail_text = tail_bytes.decode("utf-8", errors="replace")
         head_lines = head_text.splitlines()
@@ -6247,7 +6326,6 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
             tail_lines.pop(0)
             partial_dropped += 1
         lines = head_lines + tail_lines
-        truncated = True
         if partial_dropped:
             warnings.append(
                 f"Transcript byte budget exceeded ({size} > {max_bytes} bytes) — "
@@ -6264,19 +6342,25 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
     # (top-level `type` plus nested `message.content`) and the flat
     # fallback shape, so no explicit normalization is needed here.
     entries: list[dict] = []
+    first_ts = last_ts = None
     for raw in lines:
         raw = raw.strip()
         if not raw:
             continue
         try:
             obj = json.loads(raw)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             bad_lines += 1
             continue
         if not isinstance(obj, dict):
             bad_lines += 1
             continue
         entries.append(obj)
+        timestamp = _parse_ts_aware(obj.get("timestamp"))
+        if timestamp is not None:
+            last_ts = timestamp.isoformat()
+            if first_ts is None:
+                first_ts = last_ts
         # Collect any unexpected content block types for user-visible warnings.
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
         content = msg.get("content") if isinstance(msg, dict) else None
@@ -6333,6 +6417,8 @@ def parse_full_transcript(jsonl_path: Path, max_bytes: int = 5_000_000) -> dict:
         "errors": errors,
         "truncated": truncated,
         "warnings": warnings,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
         # The raw-note cap constant, preserved for backward compatibility
         # with callers that still want to inspect it.
         "raw_note_max_turns": RAW_NOTE_MAX_TURNS,
@@ -6545,17 +6631,27 @@ def upgrade_note_with_summary(
                 continue
             else:
                 # End of frontmatter
-                new_lines.append(line)
                 frontmatter_end = i + 1
                 break
         if past_first_marker:
             if line.strip().startswith('status:'):
                 new_lines.append(re.sub(r'^(\s*status:\s*).*', r'\1summarized', line) + '\n' if not line.endswith('\n') else re.sub(r'^(\s*status:\s*).*', r'\1summarized', line))
-            else:
+            elif not line.strip().startswith(('generated_at:', 'date_span:')):
                 new_lines.append(line)
 
     if frontmatter_end == 0:
         return f"Failed: malformed frontmatter in {os.path.basename(note_path)} (missing closing ---)"
+
+    frontmatter = ''.join(raw_lines[:frontmatter_end])
+    generated_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    new_lines.append(f'generated_at: {generated_at}\n')
+    span = None
+    if parse_frontmatter_field(frontmatter, 'type') != 'claude-snapshot':
+        session_id = parse_frontmatter_field(frontmatter, 'session_id') or ''
+        span = _transcript_date_span(session_id)
+        if span:
+            new_lines.append(f'date_span: "{span}"\n')
+    new_lines.append(raw_lines[frontmatter_end - 1])
 
     # Add title from original
     title_found = False
@@ -6574,12 +6670,57 @@ def upgrade_note_with_summary(
         for w in warnings:
             new_lines.append(f'- {w}\n')
 
-    # Add summary sections
-    new_lines.append('\n')
-    new_lines.append(summary_text + '\n')
+    # Extract the summary body signature BEFORE writing so we can fail the
+    # upgrade with a clear "malformed summary" error rather than silently
+    # degrading post-write verification. The signature is the first non-blank,
+    # non-heading line of the Summary section — used to prove on re-read that
+    # the body actually landed, not just the status flip.
+    #
+    # Heading detection follows ATX-heading rules strictly: `#{1,6}` must be
+    # followed by whitespace or end-of-line. A line like `#1234 issue ref` or
+    # `#hashtag note` is legitimate content, not a heading, and must not be
+    # skipped — otherwise it could produce a false "empty or heading-only
+    # Summary body" failure when it is the first real content line.
+    #
+    # The level-2 break uses `##(?:\s|$)` (any whitespace after, or EOL) so
+    # a tab-separated or double-space-separated next section like
+    # `##\tKey Decisions` still terminates the Summary block cleanly.
+    _atx_heading_re = re.compile(r'^#{1,6}(?:\s|$)')
+    _h2_re = re.compile(r'^##(?:\s|$)')
+    summary_lines = summary_text.split('\n')
+    summary_end = len(summary_lines)
+    summary_signature = None
+    in_summary = False
+    for i, line in enumerate(summary_lines):
+        stripped = line.strip()
+        if not in_summary:
+            in_summary = stripped == '## Summary'
+            continue
+        if _h2_re.match(stripped):
+            summary_end = i
+            break
+        if summary_signature is None and stripped and not _atx_heading_re.match(stripped):
+            summary_signature = stripped
 
-    # Add source note
+    if summary_signature is None:
+        return f"Failed: malformed summary (empty or heading-only Summary body) from {source} for {os.path.basename(note_path)}"
+
+    importance = parse_importance(summary_text)
+
+    span_line = ''
+    rendered_summary = summary_text
+    if span:
+        date = parse_frontmatter_field(frontmatter, 'date') or ''
+        span_line = f'> Spans {span}. This summary covers the whole session, not only {date}.'
+        if summary_end < len(summary_lines):
+            summary_body = '\n'.join(summary_lines[:summary_end]).rstrip('\n')
+            remaining_sections = '\n'.join(summary_lines[summary_end:])
+            rendered_summary = f'{summary_body}\n\n{span_line}\n\n{remaining_sections}'
+
+    new_lines.append(f'\n{rendered_summary}\n')
     new_lines.append(f'\n_(Summary source: {source})_\n')
+    if span_line and summary_end == len(summary_lines):
+        new_lines.append(f'\n{span_line}\n\n')
 
     # Preserve original audit trail sections (skip frontmatter).
     # Only exclude ## Changes Made / ## Errors Encountered if summary_text
@@ -6602,44 +6743,6 @@ def upgrade_note_with_summary(
             in_audit = False
         if in_audit:
             new_lines.append(line)
-
-    # Extract the summary body signature BEFORE writing so we can fail the
-    # upgrade with a clear "malformed summary" error rather than silently
-    # degrading post-write verification. The signature is the first non-blank,
-    # non-heading line of the Summary section — used to prove on re-read that
-    # the body actually landed, not just the status flip.
-    #
-    # Heading detection follows ATX-heading rules strictly: `#{1,6}` must be
-    # followed by whitespace or end-of-line. A line like `#1234 issue ref` or
-    # `#hashtag note` is legitimate content, not a heading, and must not be
-    # skipped — otherwise it could produce a false "empty or heading-only
-    # Summary body" failure when it is the first real content line.
-    #
-    # The level-2 break uses `##(?:\s|$)` (any whitespace after, or EOL) so
-    # a tab-separated or double-space-separated next section like
-    # `##\tKey Decisions` still terminates the Summary block cleanly.
-    _atx_heading_re = re.compile(r'^#{1,6}(?:\s|$)')
-    _h2_re = re.compile(r'^##(?:\s|$)')
-    summary_signature = None
-    in_summary = False
-    for line in summary_text.split('\n'):
-        if line.strip() == '## Summary':
-            in_summary = True
-            continue
-        if in_summary:
-            stripped = line.strip()
-            if _h2_re.match(stripped):
-                break  # next top-level section — Summary body was empty
-            if _atx_heading_re.match(stripped):
-                continue  # sub-heading inside Summary — skip but keep looking
-            if stripped:
-                summary_signature = stripped
-                break
-
-    if summary_signature is None:
-        return f"Failed: malformed summary (empty or heading-only Summary body) from {source} for {os.path.basename(note_path)}"
-
-    importance = parse_importance(summary_text)
 
     # Atomic write with fsync + post-write verification.
     # Guarantees the summary actually landed on disk before returning success.
@@ -6861,6 +6964,62 @@ def upgrade_note_with_summary(
     return status
 
 
+def _summary_note_type(raw_lines: list[str]) -> str:
+    if not raw_lines or raw_lines[0].rstrip("\r\n") != "---":
+        return ""
+    return parse_frontmatter_field("".join(raw_lines[:30]), "type") or ""
+
+
+def _snapshot_capture_time(raw_lines: list[str], note_path: str) -> datetime.datetime | None:
+    """Prefer frontmatter over the filename and use the end of whole seconds."""
+    header = [line.rstrip("\r\n") for line in raw_lines[:30]]
+    # A long frontmatter block can extend beyond the 30-line read window.
+    if header[:1] == ["---"] and ("---" in header[1:] or len(header) == 30):
+        captured_at = _parse_ts_aware(parse_frontmatter_field("\n".join(header), "captured_at"))
+        if captured_at is not None:
+            if captured_at.microsecond == 0:
+                return captured_at.replace(microsecond=999999)
+            return captured_at
+
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})-.*-snapshot-(\d{6})\.md", os.path.basename(note_path))
+    if match is None:
+        return None
+    try:
+        local = datetime.datetime.strptime(" ".join(match.groups()), "%Y-%m-%d %H%M%S")
+        return local.replace(microsecond=999999).astimezone()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _parse_summary_transcript(
+    session_id: str, note_type: str, raw_lines: list[str], note_path: str,
+) -> tuple[dict, str]:
+    """Choose the transcript range and its source label for both summary paths."""
+    cutoff = None
+    if note_type == "claude-snapshot":
+        cutoff = _snapshot_capture_time(raw_lines, note_path)
+        if cutoff is None:
+            return {}, "raw note (no capture time)"
+
+    jsonl_path = find_transcript_jsonl(session_id)
+    if not jsonl_path:
+        return {}, "raw note (JSONL not found)"
+    if cutoff is None:
+        parsed = parse_full_transcript(jsonl_path)
+    else:
+        parsed = parse_full_transcript(jsonl_path, until=cutoff)
+
+    if not parsed.get("user_msgs") and not parsed.get("assistant_msgs"):
+        source = "raw note (JSONL found but empty)"
+    elif parsed.get("truncated"):
+        source = "JSONL transcript (head+tail, middle truncated)"
+    elif parsed.get("raw_note_would_truncate"):
+        source = "JSONL transcript (raw note would have truncated)"
+    else:
+        source = "JSONL transcript (full, raw note also sufficient)"
+    return parsed, source
+
+
 def prepare_summary_input(note_path: str) -> str:
     """Check if raw note would truncate; if so, extract JSONL to temp file.
 
@@ -6873,10 +7032,10 @@ def prepare_summary_input(note_path: str) -> str:
       JSONL_PREPPED:<temp_file_path>:<note_path>
       NO_CONTENT:<note_path>
     """
-    # Read only frontmatter (first 20 lines) — avoids loading large raw notes into memory
+    # Only the frontmatter prefix is needed, even for large raw notes.
     try:
         with open(note_path, 'r', encoding='utf-8') as f:
-            raw_lines = [f.readline() for _ in range(20)]
+            raw_lines = list(islice(f, 30))
     except OSError as exc:
         print(f"[obsidian-brain] cannot read {os.path.basename(note_path)}: {exc}", file=sys.stderr)
         return f"NO_CONTENT:{note_path}"
@@ -6885,7 +7044,7 @@ def prepare_summary_input(note_path: str) -> str:
     project = "unknown"
     git_branch = "unknown"
     duration_minutes = 0.0
-    for line in raw_lines:
+    for line in raw_lines[:20]:
         stripped = line.strip()
         if stripped.startswith('session_id:'):
             session_id = stripped.split(':', 1)[1].strip().strip('"').strip("'")
@@ -6905,11 +7064,8 @@ def prepare_summary_input(note_path: str) -> str:
 
     # Find and parse JSONL transcript
     try:
-        jsonl_path = find_transcript_jsonl(session_id)
-        if not jsonl_path:
-            return f"RAW_OK:{note_path}"
-
-        parsed = parse_full_transcript(jsonl_path)
+        note_type = _summary_note_type(raw_lines)
+        parsed, _ = _parse_summary_transcript(session_id, note_type, raw_lines, note_path)
 
         # Surface transcript warnings (Issue #1: never discard these)
         for w in parsed.get("warnings", []):
@@ -6956,8 +7112,9 @@ def prepare_summary_input(note_path: str) -> str:
 {assistant_sample}
 """
 
-        # Write to temp file (use full session_id to avoid collisions)
-        temp_path = os.path.join(_ensure_secure_dir(), f"prep-{session_id}.md")
+        # Snapshots share a session ID but can have different transcript ranges.
+        note_hash = hashlib.sha256(os.fsencode(note_path)).hexdigest()[:8]
+        temp_path = os.path.join(_ensure_secure_dir(), f"prep-{session_id}-{note_hash}.md")
         try:
             with open(temp_path, 'w', encoding='utf-8') as f:
                 f.write(content)
@@ -6980,8 +7137,8 @@ def _prepare_note_for_summary(
 ) -> dict:
     """Prepare a session/snapshot note for AI summarization (the pre-model stage).
 
-    Reads the raw note, extracts session_id, parses the JSONL transcript (with
-    raw-note fallback), builds summarizer metadata, determines note_type, and
+    Reads the note's type and session_id, parses the applicable JSONL range
+    (with raw-note fallback), builds summarizer metadata, and
     (for sessions) computes the snapshot cohesion preamble into metadata.
 
     Returns a dict. On failure: {"ok": False, "status": <one-line "Failed: ..." string>,
@@ -7017,54 +7174,14 @@ def _prepare_note_for_summary(
             "fallback_reason": "no_session_id",
         }
 
-    # Find and parse the JSONL transcript
-    jsonl_path = find_transcript_jsonl(session_id)
-    parsed: dict = {}
-    warnings: list[str] = []
-    user_msgs: list[str] = []
-    assistant_msgs: list[str] = []
-    source = "raw note"
+    note_type = _summary_note_type(raw_lines)
+    parsed, source = _parse_summary_transcript(session_id, note_type, raw_lines, note_path)
+    user_msgs = parsed.get("user_msgs", [])
+    assistant_msgs = parsed.get("assistant_msgs", [])
+    warnings = parsed.get("warnings", [])
 
-    if jsonl_path:
-        parsed = parse_full_transcript(jsonl_path)
-        user_msgs = parsed.get("user_msgs", [])
-        assistant_msgs = parsed.get("assistant_msgs", [])
-        warnings = parsed.get("warnings", [])
-
-        # Decide which source to use
-        raw_note_would_truncate = parsed.get("raw_note_would_truncate", False)
-        truncated = parsed.get("truncated", False)
-
-        # Data always comes from JSONL when found — label accurately
-        if truncated:
-            source = "JSONL transcript (head+tail, middle truncated)"
-        elif raw_note_would_truncate:
-            source = "JSONL transcript (raw note would have truncated)"
-        else:
-            source = "JSONL transcript (full, raw note also sufficient)"
-    else:
-        # Fall back to raw note content for summarization
-        source = "raw note (JSONL not found)"
-        # Extract user/assistant messages from raw note conversation section.
-        # Supports both session notes (## Conversation (raw)) and snapshot notes
-        # (## Last messages (raw)).
-        in_conversation = False
-        for line in raw_lines:
-            stripped = line.strip()
-            if stripped in ('## Conversation (raw)', '## Last messages (raw)'):
-                in_conversation = True
-                continue
-            if in_conversation:
-                if stripped.startswith('## '):
-                    break
-                if stripped.startswith('**User:**'):
-                    user_msgs.append(stripped[9:].strip())
-                elif stripped.startswith('**Assistant:**'):
-                    assistant_msgs.append(stripped[14:].strip())
-
-    # Fall back to raw note if JSONL yielded empty messages (corrupted/empty JSONL)
-    if jsonl_path and not user_msgs and not assistant_msgs:
-        source = "raw note (JSONL found but empty)"
+    if not user_msgs and not assistant_msgs:
+        # The note itself preserves the conversation available when it was written.
         in_conversation = False
         for line in raw_lines:
             stripped = line.strip()
@@ -7099,16 +7216,9 @@ def _prepare_note_for_summary(
                 pass
 
     # Add files_touched and errors from parsed transcript if available
-    if jsonl_path and parsed:
+    if parsed:
         metadata["files_touched"] = parsed.get("files_touched", [])
         metadata["errors"] = parsed.get("errors", [])
-
-    # Route by note type — snapshots use a shorter, focused prompt.
-    note_type = ""
-    for line in raw_lines[:20]:
-        if line.strip().startswith("type:"):
-            note_type = line.split(":", 1)[1].strip().strip('"').strip("'")
-            break
 
     # Select generator and prepare per-type input. The snapshot cohesion
     # preamble (session path only) is computed ONCE here, before the
@@ -7306,7 +7416,7 @@ def generate_summaries_batch(
             sys.path.insert(0, _hooks_dir)
         from open_item_dedup import collect_open_items as _collect_open_items
         existing_items = _collect_open_items(vault_path, sessions_folder, project, max_sessions=10)
-    except Exception as exc:  # noqa: BLE001
+    except (ImportError, OSError) as exc:
         print(f"[obsidian-brain] open item collection failed (non-fatal): {exc}", file=sys.stderr)
 
     def _sample_msgs(user_msgs: list[str], assistant_msgs: list[str]) -> tuple[str, str]:
@@ -7426,7 +7536,7 @@ def generate_summaries_batch(
                 file=sys.stderr,
             )
             break
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             last_reason = "haiku_subprocess_error"
             print(f"[obsidian-brain] claude -p batch error ({type(exc).__name__}): {exc}", file=sys.stderr)
             break
@@ -7477,7 +7587,7 @@ def generate_summaries_batch(
                     if existing_items:
                         try:
                             block_text = _dedup_summary_open_items(block_text, existing_items)
-                        except Exception as exc:  # noqa: BLE001 — dedup is best-effort, never fail the note
+                        except (ImportError, ValueError, re.error) as exc:  # Matcher import, item unpacking, regexes.
                             print(
                                 f"[obsidian-brain] batch open-item dedup failed (non-fatal) "
                                 f"({type(exc).__name__}): {exc}",
@@ -7489,7 +7599,7 @@ def generate_summaries_batch(
             else:
                 results.append((None, "missing_section"))
         return results
-    except Exception as exc:  # noqa: BLE001
+    except (ValueError, re.error) as exc:  # Parse numbered delimiters and normalize headings with regexes.
         print(f"[obsidian-brain] batch parse error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return [(None, "missing_section")] * n
 
@@ -7710,14 +7820,27 @@ def upgrade_batch(
         used_model = summary_model
 
         for _model in models_to_try:
-            batch_out = generate_summaries_batch(
-                group_preps,
-                model=_model,
-                timeout=(summary_timeout or 120),
-                project=project,
-                vault_path=vault_path,
-                sessions_folder=sessions_folder,
-            )
+            try:
+                batch_out = generate_summaries_batch(
+                    group_preps,
+                    model=_model,
+                    timeout=(summary_timeout or 120),
+                    project=project,
+                    vault_path=vault_path,
+                    sessions_folder=sessions_folder,
+                )
+            except Exception as exc:  # noqa: BLE001 — per-group isolation
+                status = f"Failed: {type(exc).__name__}: {str(exc)[:500]}"
+                print(f"[obsidian-brain] batch summarization raised for group: {status}", file=sys.stderr)
+                for p in group_paths:
+                    results_by_path[p] = {
+                        "path": p,
+                        "status": status,
+                        "elapsed_s": 0.0,
+                        "model_used": None,
+                        "fallback_reason": "worker_exception",
+                    }
+                break
             # Escalate at group level only on whole-spawn empty_output.
             if all(text is None and reason == "empty_output" for text, reason in batch_out):
                 if _model != models_to_try[-1]:
@@ -7725,13 +7848,15 @@ def upgrade_batch(
             used_model = _model
             group_results = batch_out
             break
-
-        if group_results is None:
+        else:
             print(
                 "[obsidian-brain] BUG: group_results unset after escalation loop (empty models_to_try?)",
                 file=sys.stderr,
             )
             group_results = [(None, "empty_output")] * len(group_paths)
+
+        if group_results is None:  # Group exception already recorded for every note.
+            continue
 
         g_wall = time.monotonic() - g_t0
         per_note_elapsed = round(g_wall / len(group_paths), 2)
