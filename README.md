@@ -96,7 +96,7 @@ Run `/obsidian-setup` after installation. It will:
 | `/standup deep` | Evidence-based open-item consolidation — dedup, classify (COMPLETED/REDUNDANT/STALE/ACTIVE) using git log, GitHub releases, changelogs, and FTS5 search |
 | `/emerge` | Cross-project pattern discovery — scans vault notes within a time window and surfaces technical patterns, process patterns, knowledge gaps, and unnamed habits |
 | `/link` | Cross-reference related notes with bidirectional wikilinks |
-| `/retro` | Session retrospective — what worked, what didn't, process improvements |
+| `/retro` | Session retrospective — what worked, what didn't, process improvements. `/retro --ship` (from `/ship-issue`) saves and files without asking while the save prompt is almost always a plain "save" |
 | `/lessons` | Act on retro lessons that keep coming back: file an issue, raise an issue's milestone or priority, skip or snooze, and confirm rule and memory matches in one batch |
 | `/vault-ask` | Ask questions and get synthesized answers grounded in vault history |
 | `/check-items` | Cross-project sweep for completed open items — auto-checks off matches after user confirmation |
