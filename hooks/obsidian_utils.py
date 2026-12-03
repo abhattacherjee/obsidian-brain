@@ -4694,7 +4694,7 @@ def generate_snapshot_summary(
                 continue
             print(f"[obsidian-brain] claude -p (snapshot) timed out at {attempt_timeout}s",
                   file=sys.stderr)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             last_reason = "haiku_subprocess_error"
             print(f"[obsidian-brain] claude -p (snapshot) error: {exc}", file=sys.stderr)
             break
@@ -4871,7 +4871,7 @@ Rate this session 1-10. 1-3: trivial (config, interrupted). 4-6: standard work. 
                 metadata.get("project", "unknown"),
                 max_sessions=10,
             )
-        except Exception as exc:
+        except (ImportError, OSError) as exc:
             print(f"[obsidian-brain] open item collection failed (non-fatal): {exc}", file=sys.stderr)
 
     if existing_items:
@@ -4930,7 +4930,7 @@ Rate this session 1-10. 1-3: trivial (config, interrupted). 4-6: standard work. 
                 print(f"[obsidian-brain] claude -p timed out at {attempt_timeout}s, retrying with {attempts[i+1]}s{stderr_snippet}", file=sys.stderr)
                 continue
             print(f"[obsidian-brain] claude -p timed out at {attempt_timeout}s, giving up{stderr_snippet}", file=sys.stderr)
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             last_reason = "haiku_subprocess_error"
             print(f"[obsidian-brain] claude -p error ({type(exc).__name__}): {exc}", file=sys.stderr)
             break  # unknown error, don't retry
@@ -7350,7 +7350,7 @@ def generate_summaries_batch(
             sys.path.insert(0, _hooks_dir)
         from open_item_dedup import collect_open_items as _collect_open_items
         existing_items = _collect_open_items(vault_path, sessions_folder, project, max_sessions=10)
-    except Exception as exc:  # noqa: BLE001
+    except (ImportError, OSError) as exc:
         print(f"[obsidian-brain] open item collection failed (non-fatal): {exc}", file=sys.stderr)
 
     def _sample_msgs(user_msgs: list[str], assistant_msgs: list[str]) -> tuple[str, str]:
@@ -7470,7 +7470,7 @@ def generate_summaries_batch(
                 file=sys.stderr,
             )
             break
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             last_reason = "haiku_subprocess_error"
             print(f"[obsidian-brain] claude -p batch error ({type(exc).__name__}): {exc}", file=sys.stderr)
             break
@@ -7521,7 +7521,7 @@ def generate_summaries_batch(
                     if existing_items:
                         try:
                             block_text = _dedup_summary_open_items(block_text, existing_items)
-                        except Exception as exc:  # noqa: BLE001 — dedup is best-effort, never fail the note
+                        except (ImportError, ValueError, re.error) as exc:  # Matcher import, item unpacking, regexes.
                             print(
                                 f"[obsidian-brain] batch open-item dedup failed (non-fatal) "
                                 f"({type(exc).__name__}): {exc}",
@@ -7533,7 +7533,7 @@ def generate_summaries_batch(
             else:
                 results.append((None, "missing_section"))
         return results
-    except Exception as exc:  # noqa: BLE001
+    except (ValueError, re.error) as exc:  # Parse numbered delimiters and normalize headings with regexes.
         print(f"[obsidian-brain] batch parse error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return [(None, "missing_section")] * n
 
@@ -7754,14 +7754,27 @@ def upgrade_batch(
         used_model = summary_model
 
         for _model in models_to_try:
-            batch_out = generate_summaries_batch(
-                group_preps,
-                model=_model,
-                timeout=(summary_timeout or 120),
-                project=project,
-                vault_path=vault_path,
-                sessions_folder=sessions_folder,
-            )
+            try:
+                batch_out = generate_summaries_batch(
+                    group_preps,
+                    model=_model,
+                    timeout=(summary_timeout or 120),
+                    project=project,
+                    vault_path=vault_path,
+                    sessions_folder=sessions_folder,
+                )
+            except Exception as exc:  # noqa: BLE001 — per-group isolation
+                status = f"Failed: {type(exc).__name__}: {str(exc)[:500]}"
+                print(f"[obsidian-brain] batch summarization raised for group: {status}", file=sys.stderr)
+                for p in group_paths:
+                    results_by_path[p] = {
+                        "path": p,
+                        "status": status,
+                        "elapsed_s": 0.0,
+                        "model_used": None,
+                        "fallback_reason": "worker_exception",
+                    }
+                break
             # Escalate at group level only on whole-spawn empty_output.
             if all(text is None and reason == "empty_output" for text, reason in batch_out):
                 if _model != models_to_try[-1]:
@@ -7769,13 +7782,15 @@ def upgrade_batch(
             used_model = _model
             group_results = batch_out
             break
-
-        if group_results is None:
+        else:
             print(
                 "[obsidian-brain] BUG: group_results unset after escalation loop (empty models_to_try?)",
                 file=sys.stderr,
             )
             group_results = [(None, "empty_output")] * len(group_paths)
+
+        if group_results is None:  # Group exception already recorded for every note.
+            continue
 
         g_wall = time.monotonic() - g_t0
         per_note_elapsed = round(g_wall / len(group_paths), 2)
