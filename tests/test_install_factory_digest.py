@@ -100,6 +100,20 @@ def test_uninstall(tmp_path, env):
     assert logged_args(env) == ["bootout", f"{DOMAIN}/{LABEL}"] * 2
 
 
+def test_uninstall_dry_run(tmp_path, env):
+    plist_dir = tmp_path / "custom agents"
+    plist_dir.mkdir()
+    plist = plist_dir / f"{LABEL}.plist"
+    plist.write_text("old plist")
+
+    result = run(env, "--uninstall", "--dry-run", "--plist-dir", plist_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"DRY RUN: would remove {plist} and boot out {LABEL}\n"
+    assert plist.read_text() == "old plist"
+    assert not Path(env["CALL_LOG"]).exists()
+
+
 @pytest.mark.parametrize(("args", "error"), [
     (["--python", "python3"], "ERROR: --python must be an absolute path"),
     (["--python", "/dev/null"], "ERROR:"),

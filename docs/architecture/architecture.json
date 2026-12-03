@@ -1244,7 +1244,7 @@
             "hooks/factory_digest.py",
             "scripts/install-factory-digest.sh"
           ],
-          "purpose": "CLI: render [--since-date D --until-date D | --since ISO --until ISO] [--now ISO] [--home DIR] [--state PATH], and write [--now ISO] [--home DIR] [--state PATH] (#515). Reads ~/.claude/factory/index.json and runs.jsonl, runs factory-metrics.py lanes --json (config key factory_metrics; a relative path is never run) and the factory_spend_cmd argv with --days 1 --json, and prints a ## Factory section: merged in the window (by policy when policy_verdict ALLOW and policy_mode act, else by you), running, stalled, waiting on you (at-gate runs, escalations, parks, STOP), spend vs factory_spend_baseline, lane next-move verdicts changed since the last written digest, and a metrics stale line (sweep last_ok over 3 h, or lanes stale). An index over 360 s old prints index stale and no run numbers. render never writes state; write saves the note to the insights folder (write_vault_note), then factory-digest-state.json in the secure workdir (0o600, temp + rename). scripts/install-factory-digest.sh installs launchd agent com.obsidian-brain.factory-digest (07:10 and 18:10, absolute python, launchd PATH) and refuses a worktree path."
+          "purpose": "CLI: render [--since-date D --until-date D | --since ISO --until ISO] [--now ISO] [--home DIR] [--state PATH], and write [--now ISO] [--home DIR] [--state PATH] (#515). Reads ~/.claude/factory/index.json and runs.jsonl, runs factory-metrics.py lanes --json (config key factory_metrics; a relative path is never run) and the factory_spend_cmd argv with --days 1 --json, and prints a ## Factory section: merged in the window (by policy when policy_verdict ALLOW and policy_mode act, else by you), running, stalled, waiting on you (at-gate runs, escalations, parks, STOP), spend vs factory_spend_baseline, lane next-move verdicts changed since the last written digest, and a metrics stale line (sweep last_ok over 3 h, or lanes stale). An index over 360 s old prints index stale and no run numbers. render never writes state; write saves the note to the insights folder (write_vault_note), then factory-digest-state.json in the secure workdir (0o600, temp + rename); its ts cursor advances only when runs.jsonl was read, and a render exception saves no state. scripts/install-factory-digest.sh installs launchd agent com.obsidian-brain.factory-digest (07:10 and 18:10, absolute python, launchd PATH) and refuses a worktree path."
         }
       ]
     },
@@ -2884,7 +2884,7 @@
         {
           "from": "factory-digest-cli",
           "to": "db-hook-log",
-          "label": "one FactoryDigest line per write"
+          "label": "one FactoryDigest line per render or write"
         }
       ]
     }

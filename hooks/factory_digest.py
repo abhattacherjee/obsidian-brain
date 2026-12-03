@@ -112,9 +112,9 @@ def _merged(path, since, until):
                 if key not in latest or written >= latest[key][0]:
                     latest[key] = (written, row)
     except FileNotFoundError:
-        return ["- **Merged:** unknown (no runs.jsonl)"]
+        return ["- **Merged:** unknown (no runs.jsonl)"], False
     except OSError:
-        return ["- **Merged:** unknown (unreadable runs.jsonl)"]
+        return ["- **Merged:** unknown (unreadable runs.jsonl)"], False
 
     details = []
     policy_count = 0
@@ -128,7 +128,7 @@ def _merged(path, since, until):
     header = f"- **Merged** since {_display(since)}: {count}"
     if count:
         header += f" ({policy_count} by policy, {count - policy_count} by you)"
-    return [header, *details]
+    return [header, *details], True
 
 
 def _fresh_index(path, now):
@@ -259,9 +259,10 @@ def _render(config, home, now, since, until, state, runner):
     folder = Path(home or config.get("factory_home") or "~").expanduser() / ".claude/factory"
     index_path, runs_path = folder / "index.json", folder / "runs.jsonl"
     if not index_path.exists() and not runs_path.exists():
-        return "", None
+        return "", None, False
     index, warning = _fresh_index(index_path, now)
-    lines = ["## Factory", "", f"_As of {_display(now)}._", "", *_merged(runs_path, since, until)]
+    merged_lines, merged_ok = _merged(runs_path, since, until)
+    lines = ["## Factory", "", f"_As of {_display(now)}._", "", *merged_lines]
     if warning:
         lines.append(warning)
     lines.extend(_activity(index))
@@ -280,7 +281,7 @@ def _render(config, home, now, since, until, state, runner):
                 age = max(sweep_age, age or 0)
     if age is not None:
         lines.append(f"- metrics stale {_age(age)}")
-    return "\n".join(lines) + "\n", verdicts
+    return "\n".join(lines) + "\n", verdicts, merged_ok
 
 
 def _unavailable(exc):
@@ -293,8 +294,8 @@ def render_section(home=None, since=None, until=None, now=None, state_path=None,
         now = _timestamp(now) or datetime.now(timezone.utc)
         since = _timestamp(since) or now - timedelta(days=1)
         until = _timestamp(until) or now
-        section, _ = _render(obsidian_utils.load_config(), home, now, since, until,
-                             _read_state(_state_path(state_path)), runner)
+        section, _, _ = _render(obsidian_utils.load_config(), home, now, since, until,
+                                _read_state(_state_path(state_path)), runner)
         return section
     except Exception as exc:
         return _unavailable(exc)
@@ -318,10 +319,12 @@ def _write(args, now, runner):
     state = _read_state(path)
     previous = state or {}
     since = _timestamp(previous.get("ts")) or now - timedelta(days=1)
+    render_failed = False
     try:
-        section, verdicts = _render(config, args.home, now, since, now, state, runner)
+        section, verdicts, merged_ok = _render(config, args.home, now, since, now, state, runner)
     except Exception as exc:
-        section, verdicts = _unavailable(exc), None
+        section = _unavailable(exc)
+        render_failed = True
     if not section:
         print("no factory data")
         return "empty"
@@ -336,12 +339,17 @@ def _write(args, now, runner):
     error = obsidian_utils.write_vault_note(vault, folder, filename, content)
     if error:
         raise OSError(error)
-    new_state = {"v": 1, "ts": now.isoformat().replace("+00:00", "Z")}
-    if not isinstance(verdicts, dict):
-        verdicts = previous.get("verdicts")
-    if isinstance(verdicts, dict):
-        new_state["verdicts"] = verdicts
-    _save_state(path, new_state)
+    if not render_failed:
+        new_state = {"v": 1}
+        if merged_ok:
+            new_state["ts"] = now.isoformat().replace("+00:00", "Z")
+        elif "ts" in previous:
+            new_state["ts"] = previous["ts"]
+        if not isinstance(verdicts, dict):
+            verdicts = previous.get("verdicts")
+        if isinstance(verdicts, dict):
+            new_state["verdicts"] = verdicts
+        _save_state(path, new_state)
     print(f"OK: {Path(vault) / folder / filename}")
     return "written"
 

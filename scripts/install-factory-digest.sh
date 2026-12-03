@@ -11,7 +11,7 @@ dry_run=false
 uninstall=false
 
 usage() {
-    echo "Usage: ${0##*/} [--dry-run | --uninstall] [--plist-dir DIR] [--python PATH] [--allow-worktree]"
+    echo "Usage: ${0##*/} [--dry-run] [--uninstall] [--plist-dir DIR] [--python PATH] [--allow-worktree]"
 }
 
 while (($#)); do
@@ -49,7 +49,11 @@ if ! "$allow_worktree" && git_dir=$(git_directory --git-dir) &&
     exit 1
 fi
 
-if "$uninstall" && ! "$dry_run"; then
+if "$uninstall"; then
+    if "$dry_run"; then
+        echo "DRY RUN: would remove $plist and boot out $label"
+        exit 0
+    fi
     "$launchctl" bootout "gui/$(id -u)/$label" || true
     rm -f -- "$plist"
     echo "OK: removed $label"

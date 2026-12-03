@@ -493,7 +493,7 @@ WEEKLY='<true|false>'
 if [ "$WEEKLY" = true ]; then python3 "$HOOKS/retro_rollup.py" refresh-tracking < /dev/null; fi
 python3 "$HOOKS/retro_rollup.py" report --json < /dev/null
 echo '--- FACTORY ---'
-if test -f "$HOOKS/factory_digest.py"; then python3 "$HOOKS/factory_digest.py" render --since-date '<START_DATE>' --until-date '<END_DATE>' < /dev/null || echo 'factory digest failed'; fi
+if test -f "$HOOKS/factory_digest.py"; then python3 "$HOOKS/factory_digest.py" render --since-date '<START_DATE>' --until-date '<END_DATE>' < /dev/null || echo 'factory digest failed'; else echo 'factory digest failed: factory_digest.py missing'; fi
 ```
 
 The lines after `--- FACTORY ---` feed the `## Factory` section below; the lines before it are the lessons report.
@@ -514,7 +514,7 @@ If `lessons[]` is empty (no state yet) write `No lessons yet.` under the heading
 The software factory's state (#515), from the lines after `--- FACTORY ---` in the block above. `factory_digest.py render` reads `~/.claude/factory/index.json`, `runs.jsonl`, `factory-metrics.py lanes --json` and the `factory_spend_cmd` command. It prints a ready-made `## Factory` section: merged in the standup window (by policy or by you), running, stalled, waiting on you, spend against the baseline, lane `next move` verdicts changed since the last written digest, and a `metrics stale` or `index stale` line when its data is old. Paste that output verbatim into the note after the header block and before the project sections. Do not reword, recount or drop lines: an `unknown` or `stale` line is the answer, not a gap to fill.
 
 - No output (no factory on this machine): omit the section.
-- `factory digest failed`, or the helper is missing: write `## Factory` with the line `Factory digest unavailable.`, and go on.
+- A line starting `factory digest failed` (the command failed, or the helper is missing from the install): write `## Factory` with the line `Factory digest unavailable.`, and go on.
 - `render` never changes state. The twice-daily timer (`scripts/install-factory-digest.sh`) writes the digest notes; "changed since the last digest" means since its last note.
 
 Rules for the header sections:
