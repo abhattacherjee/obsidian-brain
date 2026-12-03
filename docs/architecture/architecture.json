@@ -1073,7 +1073,7 @@
           "files": [
             "skills/standup/SKILL.md"
           ],
-          "purpose": "RECALL. Daily/weekly cross-project standup; deep mode adds the AI item-classification + cascade-checkoff pipeline via deep_cli. A Recurring lessons section (top 5 from retro_rollup.py report --json) and, in weekly mode with lessons waiting, an offer to run /lessons (#475)."
+          "purpose": "RECALL. Daily/weekly cross-project standup; deep mode adds the AI item-classification + cascade-checkoff pipeline via deep_cli. A Recurring lessons section (top 5 from retro_rollup.py report --json) and, in weekly mode with lessons waiting, an offer to run /lessons (#475). Its lessons block also runs factory_digest.py render and pastes the ## Factory section verbatim when the machine has a software factory (#515)."
         },
         {
           "id": "sk-link",
@@ -1235,6 +1235,16 @@
             "hooks/retro_autosave.py"
           ],
           "purpose": "CLI: decide [--metrics PATH] [--state PATH] [--now ISO] (#516). /retro --ship runs it in Step 1b. It runs factory-metrics.py retro-gates --since <UTC date 60 days back> --json (config key retro_autosave_metrics, default ~/.claude/factory/metrics/scripts/factory-metrics.py; a relative path is never run), reads the save gate's integer n and stamps (never the rounded rate) and prints one JSON line {mode, reason, n, stamps}. auto while stamps/n >= 95% over n >= 100 retros; ask below 90% or under 100 retros; between 90% and 95% it keeps the last answer from a latch file (retro-autosave-state.json in the secure workdir, 0o600, temp + rename). Every metrics error answers ask and leaves the latch untouched; data outcomes exit 0, a bad --now exits 2. One RetroAutosave line per decision goes to the hook log. The rule is claude-code-config#708."
+        },
+        {
+          "id": "factory-digest-cli",
+          "name": "factory_digest.py",
+          "kind": "cli",
+          "files": [
+            "hooks/factory_digest.py",
+            "scripts/install-factory-digest.sh"
+          ],
+          "purpose": "CLI: render [--since-date D --until-date D | --since ISO --until ISO] [--now ISO] [--home DIR] [--state PATH], and write [--now ISO] [--home DIR] [--state PATH] (#515). Reads ~/.claude/factory/index.json and runs.jsonl, runs factory-metrics.py lanes --json (config key factory_metrics; a relative path is never run) and the factory_spend_cmd argv with --days 1 --json, and prints a ## Factory section: merged in the window (by policy when policy_verdict ALLOW and policy_mode act, else by you), running, stalled, waiting on you (at-gate runs, escalations, parks, STOP), spend vs factory_spend_baseline, lane next-move verdicts changed since the last written digest, and a metrics stale line (sweep last_ok over 3 h, or lanes stale). An index over 360 s old prints index stale and no run numbers. render never writes state; write saves the note to the insights folder (write_vault_note), then factory-digest-state.json in the secure workdir (0o600, temp + rename). scripts/install-factory-digest.sh installs launchd agent com.obsidian-brain.factory-digest (07:10 and 18:10, absolute python, launchd PATH) and refuses a worktree path."
         }
       ]
     },
@@ -2843,6 +2853,38 @@
           "from": "sk-retro",
           "to": "retro-gate-sentinel",
           "label": "the gate arms and clears as in ask mode"
+        }
+      ]
+    },
+    {
+      "id": "factory-digest",
+      "name": "/standup factory section and the digest timer",
+      "description": "/standup Step 9 and the twice-daily launchd timer run factory_digest.py, which reads the software factory's files and two read-only commands and prints the factory section (#515). Stale or missing data prints stale or unknown, never old numbers.",
+      "steps": [
+        {
+          "from": "sk-standup",
+          "to": "factory-digest-cli",
+          "label": "render --since-date/--until-date (read-only)"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "load-config",
+          "label": "factory_home, factory_metrics, factory_spend_cmd, factory_spend_baseline"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "db-secure-workdir",
+          "label": "factory-digest-state.json: verdicts read; written only by write"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "write-vault-note",
+          "label": "write: YYYY-MM-DD-factory-digest-HHMM.md"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "db-hook-log",
+          "label": "one FactoryDigest line per write"
         }
       ]
     }
