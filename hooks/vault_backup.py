@@ -608,18 +608,36 @@ def _drill_checks(job: Job, scratch: Path) -> dict:
 
 def run_drill() -> int:
     job = Job("restore-drill.err.log")
-    scratch = Path(tempfile.mkdtemp(prefix="ob-drill-"))
     try:
-        result = _drill_checks(job, scratch)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    if scratch.exists():
-        raise JobError(EXIT_CLEANUP, f"the drill passed but {scratch} (a restored copy) was not removed")
-    update_status(job.home, "lastRestoreDrill", {"epoch": int(time.time()), "ok": True, **result})
-    notify(job.paths, job.log, "success", job.started,
-           ["--noun", f"Restore drill (snapshot {result['snapshot_age_h']} h old)", "--no-repo-stats"])
-    print(f"obsidian-brain restore drill: ok ({result})")
+        scratch = Path(tempfile.mkdtemp(prefix="ob-drill-"))
+        try:
+            result = _drill_checks(job, scratch)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if scratch.exists():
+            raise JobError(EXIT_CLEANUP, f"the drill passed but {scratch} (a restored copy) was not removed")
+        update_status(job.home, "lastRestoreDrill", {"epoch": int(time.time()), "ok": True, **result})
+        notify(job.paths, job.log, "success", job.started,
+               ["--noun", f"Restore drill (snapshot {result['snapshot_age_h']} h old)", "--no-repo-stats"])
+        print(f"obsidian-brain restore drill: ok ({result})")
+    except Exception as exc:  # JobError, or an unexpected error that main() maps to EXIT_FAILED
+        _record_failed_drill(job, exc.code if isinstance(exc, JobError) else EXIT_FAILED, exc)
+        raise
+    except SystemExit as exc:  # timeout (124) or signal (143)
+        _record_failed_drill(job, exc.code, exc)
+        raise
     return EXIT_OK
+
+
+def _record_failed_drill(job: Job, code, exc: BaseException) -> None:
+    """Mark the drill as failed in the status file so vault-doctor reports it; never mask exc."""
+    try:
+        update_status(job.home, "lastRestoreDrill", {
+            "epoch": int(time.time()), "ok": False, "exit": code,
+            "reason": (str(exc) if isinstance(exc, JobError) else f"{type(exc).__name__}: {exc}")[:300],
+        })
+    except OSError:
+        pass
 
 
 def main(argv: "list | None" = None) -> int:

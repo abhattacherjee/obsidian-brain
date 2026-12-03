@@ -204,6 +204,9 @@ def test_backup_success_keeps_credentials_away_from_the_notifier(env):
 
     calls = env.calls()
     cmds = [c["argv"] for c in calls]
+    for argv, command in zip(cmds[:2], ("backup", "forget")):
+        index = argv.index(command)
+        assert argv[:index][-2:] == ["--retry-lock", "10m"]
     assert cmds[0][cmds[0].index("backup"):][:3] == ["backup", "--host", "obsidian-brain"]
     assert str(env.vault) in cmds[0] and str(env.config) in cmds[0]
     assert str(env.vault / ".obsidian" / "workspace*.json") in cmds[0]
@@ -213,6 +216,8 @@ def test_backup_success_keeps_credentials_away_from_the_notifier(env):
         assert "--host" in argv or "stats" in argv
         if "snapshots" in argv or "stats" in argv:
             assert "--no-lock" in argv
+        if any(command in argv for command in ("snapshots", "stats", "restore")):
+            assert "--retry-lock" not in argv
     assert all(c["password"] == PASSWORD for c in calls)
     # restic gets the pass-through keys and the credentials, nothing else from this process.
     assert not [k for c in calls for k in c["env"] if k.startswith("OBSIDIAN_BRAIN_")]
@@ -463,6 +468,7 @@ def test_drill_success_records_status_and_notifies(env):
     assert "lastSnapshotEpoch" in env.status
     restore = [c["argv"] for c in env.calls() if "restore" in c["argv"]][0]
     assert restore[:2] == ["--no-lock", "restore"] and "--host" in restore
+    assert "--retry-lock" not in restore
     argv = env.notices()[-1]["argv"]
     assert "--no-repo-stats" in argv
     assert argv[argv.index("--noun") + 1].startswith("Restore drill")
@@ -562,8 +568,30 @@ def test_drill_consistent_truncation_is_caught_against_live(env):
 def test_drill_with_no_samples_fails(env):
     for note in env.vault.rglob("*.md"):
         os.utime(note, None)
-    assert _backup_then_drill(env) == 10
+    env.set_fake(snap_time=_now_restic())
+    assert vault_backup.main(["backup"]) == 0
+    snapshot_epoch = env.status["lastSnapshotEpoch"]
+    vault_backup.update_status(env.home, "lastRestoreDrill", {"epoch": 1, "ok": True})
+    started = int(time.time())
+    assert vault_backup.main(["drill"]) == 10
     assert "no sample notes" in env.log("restore-drill.err.log")
+    assert env.status["lastSnapshotEpoch"] == snapshot_epoch
+    drill = env.status["lastRestoreDrill"]
+    assert drill["ok"] is False
+    assert drill["exit"] == 10
+    assert drill["reason"] == "the backup recorded no sample notes to compare"
+    assert started <= drill["epoch"] <= int(time.time())
+
+
+def test_lock_busy_drill_leaves_status_unchanged(env, monkeypatch):
+    monkeypatch.setenv("OBSIDIAN_BRAIN_BACKUP_LOCK_WAIT_S", "1")
+    assert _backup_then_drill(env) == 0
+    status = env.home / "backup-status.json"
+    before = status.read_bytes()
+    with open(env.home / "backup.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert vault_backup.main(["drill"]) == 75
+    assert status.read_bytes() == before
 
 
 def test_drill_cleanup_failure_exits_11(env, monkeypatch):
@@ -573,7 +601,42 @@ def test_drill_cleanup_failure_exits_11(env, monkeypatch):
     assert vault_backup.main(["drill"]) == 11
     assert "was not removed" in env.log("restore-drill.err.log")
     assert [p.name[:9] for p in (env.tmp / "tmp").iterdir()] == ["ob-drill-"]
-    assert "lastRestoreDrill" not in env.status
+    drill = env.status["lastRestoreDrill"]
+    assert drill["ok"] is False
+    assert drill["exit"] == 11
+    assert "was not removed" in drill["reason"]
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+@pytest.mark.parametrize("error,code,reason", [
+    (vault_backup.JobError(10, "long reason " * 30), 10, ("long reason " * 30)[:300]),
+    (SystemExit(143), 143, "SystemExit: 143"),
+    (RuntimeError("boom"), vault_backup.EXIT_FAILED, "RuntimeError: boom"),
+])
+def test_drill_reraises_the_original_failure(env, monkeypatch, error, code, reason, write_fails):
+    writes = []
+
+    def fail_checks(_job, _scratch):
+        raise error
+
+    def fail_write(_home, key, _value):
+        writes.append(key)
+        raise OSError("status write failed")
+
+    monkeypatch.setattr(vault_backup, "_drill_checks", fail_checks)
+    if write_fails:
+        monkeypatch.setattr(vault_backup, "update_status", fail_write)
+    with pytest.raises(type(error)) as caught:
+        vault_backup.run_drill()
+    assert caught.value is error
+    assert not list((env.tmp / "tmp").iterdir())
+    if write_fails:
+        assert writes == ["lastRestoreDrill"]
+    else:
+        drill = env.status["lastRestoreDrill"]
+        assert drill["ok"] is False
+        assert drill["exit"] == code
+        assert drill["reason"] == reason
 
 
 def test_drill_live_db_unreadable_exits_4(env, monkeypatch):

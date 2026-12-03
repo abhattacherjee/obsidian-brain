@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,7 +51,11 @@ def ops_env(tmp_path):
 
 
 def _fake_python(ops_env, body: str) -> None:
-    ops_env["fake_py"].write_text("#!/bin/bash\necho \"$@\" > \"$FAKE_ARGS\"\n" + body)
+    ops_env["fake_py"].write_text(
+        "#!/bin/bash\n"
+        f'if [ "$1" = "$OBSIDIAN_BRAIN_RESTIC_NOTIFY" ]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
+        'echo "$@" > "$FAKE_ARGS"\n' + body
+    )
     ops_env["fake_py"].chmod(0o755)
 
 
@@ -109,6 +115,21 @@ def test_missing_interpreter_still_alerts(ops_env):
                 OBSIDIAN_BRAIN_BACKUP_PYTHON=str(ops_env["tmp"] / "no-such-python"))
     assert done.returncode == 127
     assert _notices(ops_env)[0]["argv"][3] == "127"
+
+
+def test_failure_notice_uses_configured_interpreter_without_python3_on_path(ops_env):
+    bin_dir = ops_env["tmp"] / "bin"
+    bin_dir.mkdir()
+    dirname = shutil.which("dirname")
+    assert dirname is not None
+    (bin_dir / "dirname").symlink_to(dirname)
+    _fake_python(ops_env, "exit 6\n")
+
+    done = _run(ops_env, "backup-obsidian-brain.sh", PATH=str(bin_dir))
+
+    assert done.returncode == 6
+    (notice,) = _notices(ops_env)
+    assert notice["argv"][:4] == ["--outcome", "fail", "--rc", "6"]
 
 
 def test_missing_notifier_says_not_reported(ops_env):
@@ -183,14 +204,36 @@ def test_installer_usage(installer, args):
     assert _install(installer, *args).returncode == 64
 
 
-def test_installer_refuses_a_worktree_without_the_override(installer):
+def test_installer_refuses_a_worktree_without_the_override(installer, tmp_path):
     env = {k: v for k, v in installer["env"].items() if k != "OBSIDIAN_BRAIN_INSTALL_ANY_CHECKOUT"}
-    done = subprocess.run(["/bin/bash", str(OPS / "install-backup-launchd.sh")], env=env,
-                          capture_output=True, text=True, timeout=60)
-    if "/.claude/worktrees/" in str(REPO):
-        assert done.returncode == 64 and "worktree" in done.stderr
-    else:
-        assert done.returncode == 0
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    main = tmp_path / "main"
+    worktree = tmp_path / "linked"
+    main.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(main), *args],
+                       env=env, check=True, capture_output=True, text=True, timeout=60)
+
+    def install(checkout, **overrides):
+        return subprocess.run(["/bin/bash", str(checkout / "ops" / "install-backup-launchd.sh")],
+                              env={**env, **overrides}, capture_output=True, text=True, timeout=60)
+
+    git("init")
+    git("config", "--local", "user.name", "Backup Ops Test")
+    git("config", "--local", "user.email", "backup-ops@example.invalid")
+    shutil.copytree(OPS, main / "ops")
+    git("add", "ops")
+    git("commit", "-m", "Add backup ops")
+    git("worktree", "add", "--detach", str(worktree))
+
+    done = install(worktree)
+    assert done.returncode == 64, done.stderr
+    assert "worktree" in done.stderr
+    done = install(main)
+    assert done.returncode == 0, done.stderr
+    done = install(worktree, OBSIDIAN_BRAIN_INSTALL_ANY_CHECKOUT="1")
+    assert done.returncode == 0, done.stderr
 
 
 def test_installer_bootstrap_failure_exits_1(installer):

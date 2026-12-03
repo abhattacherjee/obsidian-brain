@@ -5,7 +5,8 @@
 # and the success notice are in Python. This file owns the failure notice: `trap finish
 # EXIT` posts --outcome fail on any non-zero exit, so a Python crash, a missing
 # interpreter (127) or an early exit still alerts. Python never sends a fail notice, so
-# there is one alert per failure.
+# there is one alert per failure. The notifier uses the job's interpreter when available
+# and falls back to python3 from PATH otherwise.
 #
 # This shell never reads the restic env file, so the notifier never sees credentials, and
 # every fail notice passes --no-repo-stats (without it the notifier runs `restic stats` on
@@ -29,7 +30,7 @@ OB_ERRLOG=""
 OB_NOUN=""
 
 ob_notify_fail() { # rc
-  local rc="$1" source=scheduled args=()
+  local rc="$1" source=scheduled notify_py="$OB_PY" args=()
   [ "${RESTIC_RUN_SOURCE:-}" = manual ] && source=manual
   if [ ! -f "$OB_NOTIFY" ]; then
     echo "obsidian-brain backup: no notifier at $OB_NOTIFY; this failure (exit $rc) was NOT reported" >&2
@@ -37,7 +38,8 @@ ob_notify_fail() { # rc
   fi
   [ -n "$OB_NOUN" ] && args+=(--noun "$OB_NOUN")
   [ -s "$OB_ERRLOG" ] && args+=(--err-tail-file "$OB_ERRLOG")
-  if ! python3 "$OB_NOTIFY" --outcome fail --rc "$rc" --duration-s "$SECONDS" \
+  command -v "$notify_py" >/dev/null || notify_py=python3
+  if ! "$notify_py" "$OB_NOTIFY" --outcome fail --rc "$rc" --duration-s "$SECONDS" \
       --source "$source" --label "Obsidian Brain" --footer-path "~/.claude/obsidian-brain" \
       --no-repo-stats ${args[@]+"${args[@]}"}; then
     echo "obsidian-brain backup: the notifier failed; this failure (exit $rc) may NOT be reported" >&2

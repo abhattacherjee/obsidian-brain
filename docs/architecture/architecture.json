@@ -1376,7 +1376,7 @@
           "files": [
             "hooks/vault_backup.py"
           ],
-          "purpose": "~/.claude/obsidian-brain/backup/backup-status.json (0600, temp file + rename, read-merge-write): lastSnapshotEpoch from the backup and lastRestoreDrill {epoch, ok, rows, md_count, snapshot_age_h} from the drill. The same 0700 folder holds dump/ (vault-index.db and backup-meta.json, what restic backs up), backup.lock and the two jobs' error logs. Read by the backup-freshness vault-doctor check."
+          "purpose": "~/.claude/obsidian-brain/backup/backup-status.json (0600, temp file + rename, read-merge-write): lastSnapshotEpoch from the backup and lastRestoreDrill {epoch, ok, rows, md_count, snapshot_age_h} from a passing drill, or {epoch, ok: false, exit, reason} from a failed one. The same 0700 folder holds dump/ (vault-index.db and backup-meta.json, what restic backs up), backup.lock and the two jobs' error logs. Read by the backup-freshness vault-doctor check."
         }
       ]
     },

@@ -55,7 +55,7 @@ touch another job's snapshots even in a shared repo.
 4. Check that `~/.config/restic/restic-notify.py` and `~/.config/restic/discord-webhook.url`
    exist (they come from OpenClaw).
 5. From the main checkout (on `develop`, not a worktree), install both jobs:
-   `bash ops/install-backup-launchd.sh`.
+   `bash ops/install-backup-launchd.sh`. It refuses a linked git worktree with exit 64.
 6. Run each once by hand and check the Discord embeds:
    `RESTIC_RUN_SOURCE=manual bash ops/backup-obsidian-brain.sh`, then
    `RESTIC_RUN_SOURCE=manual bash ops/restore-drill-obsidian-brain.sh`.
@@ -109,7 +109,9 @@ size to the notifier as a number.
 
 ## Status and vault-doctor
 
-Each successful backup writes `lastSnapshotEpoch`, and each passing drill writes
-`lastRestoreDrill`, to `~/.claude/obsidian-brain/backup/backup-status.json`.
-`/vault-doctor --check backup-freshness` reports a backup older than 36 hours or a drill
-older than 10 days, so a job that stopped running shows up even though it sends no alert.
+Each successful backup writes `lastSnapshotEpoch`, and each drill writes `lastRestoreDrill`,
+to `~/.claude/obsidian-brain/backup/backup-status.json`. A failed drill writes `ok: false` with
+its exit code and reason (a drill that finds the lock busy writes nothing).
+`/vault-doctor --check backup-freshness` reports a backup older than 36 hours, or a drill that
+is older than 10 days or did not pass, so a job that stopped running shows up even though it
+sends no alert.

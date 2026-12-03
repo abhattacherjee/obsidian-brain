@@ -6,10 +6,12 @@
 # `install-backup-launchd.sh --only <label>` as the restart_command.
 #
 # Run it from the main checkout (parked on develop), never from a worktree: the plist
-# points at this checkout's ops/ scripts.
+# points at this checkout's ops/ scripts. It refuses (exit 64) a linked git worktree (its
+# git dir differs from the common dir), or, without git, a path under .claude/worktrees/.
 #
-# Exit: 0 installed; 64 usage; 1 a plist failed to render, lint or bootstrap.
-# Overrides (tests): OBSIDIAN_BRAIN_LAUNCH_AGENTS_DIR, OBSIDIAN_BRAIN_LAUNCHCTL.
+# Exit: 0 installed; 64 usage or a worktree; 1 a plist failed to render, lint or bootstrap.
+# Overrides (tests): OBSIDIAN_BRAIN_LAUNCH_AGENTS_DIR, OBSIDIAN_BRAIN_LAUNCHCTL,
+# OBSIDIAN_BRAIN_INSTALL_ANY_CHECKOUT=1 (install from a worktree anyway).
 set -uo pipefail
 umask 022
 
@@ -26,13 +28,26 @@ case "${1:-}" in
   *) echo "usage: $0 [--only <label>]" >&2; exit 64 ;;
 esac
 
-case "$REPO" in
-  */.claude/worktrees/*)
-    if [ "${OBSIDIAN_BRAIN_INSTALL_ANY_CHECKOUT:-}" != 1 ]; then
-      echo "refusing: $REPO is a worktree; run this from the main checkout" >&2
-      exit 64
-    fi ;;
-esac
+is_worktree() {
+  local git_dir common_dir
+  if [ "$(git -C "$REPO" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] &&
+      git_dir="$(git -C "$REPO" rev-parse --git-dir 2>/dev/null)" &&
+      common_dir="$(git -C "$REPO" rev-parse --git-common-dir 2>/dev/null)" &&
+      git_dir="$(cd "$REPO" && CDPATH= cd -- "$git_dir" && pwd -P)" &&
+      common_dir="$(cd "$REPO" && CDPATH= cd -- "$common_dir" && pwd -P)"; then
+    [ "$git_dir" != "$common_dir" ]
+  else
+    case "$REPO" in
+      */.claude/worktrees/*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+}
+
+if [ "${OBSIDIAN_BRAIN_INSTALL_ANY_CHECKOUT:-}" != 1 ] && is_worktree; then
+  echo "refusing: $REPO is a worktree; run this from the main checkout" >&2
+  exit 64
+fi
 
 BACKUP_HOME="${OBSIDIAN_BRAIN_BACKUP_HOME:-$HOME/.claude/obsidian-brain/backup}"
 mkdir -p "$BACKUP_HOME" && chmod 700 "$BACKUP_HOME" || exit 1

@@ -184,9 +184,10 @@ def test_apply_returns_one_unresolved_result_per_issue(tmp_path, backup_paths):
 
     results = bf.apply(issues, str(backup_root))
 
-    assert results == [
-        vault_doctor_checks.Result(bf.NAME, issue.note_path, "unresolved") for issue in issues
-    ]
+    # Compare fields, not Result instances: test_vault_doctor.py reloads vault_doctor_checks,
+    # so on the same xdist worker bf's Result can be a different class from the package's.
+    fields = [(r.check, r.note_path, r.status, r.backup_path, r.error) for r in results]
+    assert fields == [(bf.NAME, issue.note_path, "unresolved", None, None) for issue in issues]
     assert len(results) == 2
     assert not backup_root.exists()
     assert status_path.read_text(encoding="utf-8") == "{}"
