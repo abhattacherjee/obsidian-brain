@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 from typing import Optional
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from itertools import islice
 from pathlib import Path
 
@@ -5591,6 +5591,8 @@ def build_context_brief(
     most_recent_snaps: list[dict] = []
     for i, (fname, fpath, meta) in enumerate(session_files[:5]):
         date = meta.get('date', '')
+        if date_span := meta.get('date_span'):
+            date = f"{date} (spans {date_span})"
         title = meta.get('project', project)
         branch = meta.get('git_branch', '')
         # Format duration as readable time
@@ -6163,6 +6165,51 @@ def find_transcript_jsonl(session_id: str) -> Path | None:
     return None
 
 
+def _transcript_date_span(session_id: str) -> str | None:
+    """Return the local date range between the first and last dated records."""
+    def first_date(lines: Iterable[bytes]) -> datetime.date | None:
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(record, dict):
+                timestamp = _parse_ts_aware(record.get("timestamp"))
+                if timestamp is not None:
+                    return timestamp.astimezone().date()
+        return None
+
+    window = 256 * 1024
+    try:
+        path = find_transcript_jsonl(session_id)
+        if path is None:
+            return None
+        with path.open("rb") as transcript:
+            size = os.fstat(transcript.fileno()).st_size
+            head = transcript.read(window)
+            if size > window and not head.endswith(b"\n"):
+                head = head.rpartition(b"\n")[0]
+            first = first_date(head.splitlines())
+
+            tail_offset = max(0, size - window)
+            if tail_offset:
+                transcript.seek(tail_offset - 1)
+                tail_is_partial = transcript.read(1) != b"\n"
+            else:
+                transcript.seek(0)
+                tail_is_partial = False
+            tail = transcript.read(window)
+            if tail_is_partial:
+                tail = tail.partition(b"\n")[2]
+            last = first_date(reversed(tail.splitlines()))
+    except (OSError, ValueError, OverflowError):
+        return None
+
+    if first is not None and last is not None and first != last:
+        return f"{first.isoformat()} to {last.isoformat()}"
+    return None
+
+
 def parse_full_transcript(
     jsonl_path: Path, max_bytes: int = 5_000_000, until: datetime.datetime | None = None,
 ) -> dict:
@@ -6584,17 +6631,27 @@ def upgrade_note_with_summary(
                 continue
             else:
                 # End of frontmatter
-                new_lines.append(line)
                 frontmatter_end = i + 1
                 break
         if past_first_marker:
             if line.strip().startswith('status:'):
                 new_lines.append(re.sub(r'^(\s*status:\s*).*', r'\1summarized', line) + '\n' if not line.endswith('\n') else re.sub(r'^(\s*status:\s*).*', r'\1summarized', line))
-            else:
+            elif not line.strip().startswith(('generated_at:', 'date_span:')):
                 new_lines.append(line)
 
     if frontmatter_end == 0:
         return f"Failed: malformed frontmatter in {os.path.basename(note_path)} (missing closing ---)"
+
+    frontmatter = ''.join(raw_lines[:frontmatter_end])
+    generated_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    new_lines.append(f'generated_at: {generated_at}\n')
+    span = None
+    if parse_frontmatter_field(frontmatter, 'type') != 'claude-snapshot':
+        session_id = parse_frontmatter_field(frontmatter, 'session_id') or ''
+        span = _transcript_date_span(session_id)
+        if span:
+            new_lines.append(f'date_span: "{span}"\n')
+    new_lines.append(raw_lines[frontmatter_end - 1])
 
     # Add title from original
     title_found = False
@@ -6613,12 +6670,57 @@ def upgrade_note_with_summary(
         for w in warnings:
             new_lines.append(f'- {w}\n')
 
-    # Add summary sections
-    new_lines.append('\n')
-    new_lines.append(summary_text + '\n')
+    # Extract the summary body signature BEFORE writing so we can fail the
+    # upgrade with a clear "malformed summary" error rather than silently
+    # degrading post-write verification. The signature is the first non-blank,
+    # non-heading line of the Summary section — used to prove on re-read that
+    # the body actually landed, not just the status flip.
+    #
+    # Heading detection follows ATX-heading rules strictly: `#{1,6}` must be
+    # followed by whitespace or end-of-line. A line like `#1234 issue ref` or
+    # `#hashtag note` is legitimate content, not a heading, and must not be
+    # skipped — otherwise it could produce a false "empty or heading-only
+    # Summary body" failure when it is the first real content line.
+    #
+    # The level-2 break uses `##(?:\s|$)` (any whitespace after, or EOL) so
+    # a tab-separated or double-space-separated next section like
+    # `##\tKey Decisions` still terminates the Summary block cleanly.
+    _atx_heading_re = re.compile(r'^#{1,6}(?:\s|$)')
+    _h2_re = re.compile(r'^##(?:\s|$)')
+    summary_lines = summary_text.split('\n')
+    summary_end = len(summary_lines)
+    summary_signature = None
+    in_summary = False
+    for i, line in enumerate(summary_lines):
+        stripped = line.strip()
+        if not in_summary:
+            in_summary = stripped == '## Summary'
+            continue
+        if _h2_re.match(stripped):
+            summary_end = i
+            break
+        if summary_signature is None and stripped and not _atx_heading_re.match(stripped):
+            summary_signature = stripped
 
-    # Add source note
+    if summary_signature is None:
+        return f"Failed: malformed summary (empty or heading-only Summary body) from {source} for {os.path.basename(note_path)}"
+
+    importance = parse_importance(summary_text)
+
+    span_line = ''
+    rendered_summary = summary_text
+    if span:
+        date = parse_frontmatter_field(frontmatter, 'date') or ''
+        span_line = f'> Spans {span}. This summary covers the whole session, not only {date}.'
+        if summary_end < len(summary_lines):
+            summary_body = '\n'.join(summary_lines[:summary_end]).rstrip('\n')
+            remaining_sections = '\n'.join(summary_lines[summary_end:])
+            rendered_summary = f'{summary_body}\n\n{span_line}\n\n{remaining_sections}'
+
+    new_lines.append(f'\n{rendered_summary}\n')
     new_lines.append(f'\n_(Summary source: {source})_\n')
+    if span_line and summary_end == len(summary_lines):
+        new_lines.append(f'\n{span_line}\n\n')
 
     # Preserve original audit trail sections (skip frontmatter).
     # Only exclude ## Changes Made / ## Errors Encountered if summary_text
@@ -6641,44 +6743,6 @@ def upgrade_note_with_summary(
             in_audit = False
         if in_audit:
             new_lines.append(line)
-
-    # Extract the summary body signature BEFORE writing so we can fail the
-    # upgrade with a clear "malformed summary" error rather than silently
-    # degrading post-write verification. The signature is the first non-blank,
-    # non-heading line of the Summary section — used to prove on re-read that
-    # the body actually landed, not just the status flip.
-    #
-    # Heading detection follows ATX-heading rules strictly: `#{1,6}` must be
-    # followed by whitespace or end-of-line. A line like `#1234 issue ref` or
-    # `#hashtag note` is legitimate content, not a heading, and must not be
-    # skipped — otherwise it could produce a false "empty or heading-only
-    # Summary body" failure when it is the first real content line.
-    #
-    # The level-2 break uses `##(?:\s|$)` (any whitespace after, or EOL) so
-    # a tab-separated or double-space-separated next section like
-    # `##\tKey Decisions` still terminates the Summary block cleanly.
-    _atx_heading_re = re.compile(r'^#{1,6}(?:\s|$)')
-    _h2_re = re.compile(r'^##(?:\s|$)')
-    summary_signature = None
-    in_summary = False
-    for line in summary_text.split('\n'):
-        if line.strip() == '## Summary':
-            in_summary = True
-            continue
-        if in_summary:
-            stripped = line.strip()
-            if _h2_re.match(stripped):
-                break  # next top-level section — Summary body was empty
-            if _atx_heading_re.match(stripped):
-                continue  # sub-heading inside Summary — skip but keep looking
-            if stripped:
-                summary_signature = stripped
-                break
-
-    if summary_signature is None:
-        return f"Failed: malformed summary (empty or heading-only Summary body) from {source} for {os.path.basename(note_path)}"
-
-    importance = parse_importance(summary_text)
 
     # Atomic write with fsync + post-write verification.
     # Guarantees the summary actually landed on disk before returning success.

@@ -1,4 +1,4 @@
-"""Snapshot summary inputs are bounded by the conversation at capture time."""
+"""Summary input cutoffs, generation timestamps, and local session dates."""
 
 import datetime
 import hashlib
@@ -227,3 +227,164 @@ def test_aware_parser_handles_naive_epoch_and_invalid_values():
     assert utils._parse_ts_aware("0") == datetime.datetime(1970, 1, 1, tzinfo=utc)
     for invalid in (None, 123, {}, "garbage", "1e999"):
         assert utils._parse_ts_aware(invalid) is None
+
+
+SUMMARY_TITLE = "Fixed the login bug and deployed to production."
+SUMMARY_BODY = f"## Summary\n{SUMMARY_TITLE}\nFollowed up on the deployment.\n"
+SUMMARY = SUMMARY_BODY + "\n## Key Decisions\n- Used JWT for session management.\n"
+MULTI_DAY_SPAN = "2026-09-07 to 2026-09-10"
+
+
+@pytest.fixture
+def session_note(sample_unsummarized_note, monkeypatch):
+    note = sample_unsummarized_note.with_name("2026-09-07-test-project-ef01.md")
+    note.write_text(
+        sample_unsummarized_note.read_text(encoding="utf-8").replace("2026-04-10", "2026-09-07"),
+        encoding="utf-8",
+    )
+    sample_unsummarized_note.unlink()
+    # The shared fixture in conftest.py already redirects the vault index.
+    monkeypatch.setattr(utils, "_get_session_id_fast", lambda: "test-summary-dating")
+    return note
+
+
+def _write_timestamps(transcript, first, last):
+    transcript.write_text(
+        _record("user", "first", first) + _record("assistant", "last", last),
+        encoding="utf-8",
+    )
+
+
+def _upgrade(note, tmp_vault, summary=SUMMARY):
+    result = utils.upgrade_note_with_summary(
+        str(note), summary, str(tmp_vault), "claude-sessions", "test-project", "test",
+    )
+    assert result.startswith("Upgraded "), result
+    return note.read_text(encoding="utf-8")
+
+
+def _assert_generated_at(content):
+    frontmatter = content.split("---\n", 2)[1]
+    generated_at = utils.parse_frontmatter_field(frontmatter, "generated_at")
+    assert generated_at is not None
+    instant = datetime.datetime.fromisoformat(generated_at)
+    assert instant.utcoffset() is not None
+    assert generated_at == instant.astimezone().isoformat(timespec="seconds")
+    return frontmatter
+
+
+def test_single_day_summary_has_generation_time_only(session_note, tmp_vault, transcript, denver_tz):
+    _write_timestamps(transcript, "2026-09-07T20:00:00Z", "2026-09-07T22:00:00Z")
+
+    content = _upgrade(session_note, tmp_vault)
+
+    assert "date_span:" not in _assert_generated_at(content)
+    assert "> Spans" not in content
+
+
+@pytest.mark.parametrize("summary", [SUMMARY, SUMMARY_BODY], ids=["with-next-section", "summary-only"])
+def test_multi_day_summary_ends_with_local_span(
+    session_note, tmp_vault, transcript, denver_tz, monkeypatch, summary,
+):
+    _write_timestamps(transcript, "2026-09-08T01:00:00Z", "2026-09-10T20:00:00Z")
+
+    def find_transcript(session_id):
+        assert session_id == "unsummarized-session-id"
+        return transcript
+
+    monkeypatch.setattr(utils, "find_transcript_jsonl", find_transcript)
+    content = _upgrade(session_note, tmp_vault, summary)
+
+    frontmatter = _assert_generated_at(content)
+    assert f'date_span: "{MULTI_DAY_SPAN}"' in frontmatter.splitlines()
+    assert "date: 2026-09-07" in frontmatter.splitlines()
+    summary_block = content.split("## Summary\n", 1)[1].split("\n## ", 1)[0]
+    lines = summary_block.rstrip().splitlines()
+    assert lines[0] == SUMMARY_TITLE
+    assert lines[-2] == ""
+    assert lines[-1] == (
+        f"> Spans {MULTI_DAY_SPAN}. This summary covers the whole session, not only 2026-09-07."
+    )
+    assert content.count("> Spans") == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "expected"),
+    [
+        ("2026-09-08T01:00:00Z", "2026-09-08T05:00:00Z", None),
+        ("2026-09-07T20:00:00Z", "2026-09-08T08:00:00Z", "2026-09-07 to 2026-09-08"),
+        ("2026-09-08T01:00:00Z", "2026-09-10T20:00:00Z", MULTI_DAY_SPAN),
+    ],
+    ids=["same-local-day", "next-local-day", "multi-day"],
+)
+def test_transcript_date_span_uses_local_dates(transcript, denver_tz, first, last, expected):
+    _write_timestamps(transcript, first, last)
+    assert utils._transcript_date_span("session") == expected
+
+
+def test_reupgrade_replaces_dating_fields_and_clears_stale_span(
+    session_note, tmp_vault, transcript, denver_tz,
+):
+    _write_timestamps(transcript, "2026-09-07T20:00:00Z", "2026-09-10T20:00:00Z")
+    _upgrade(session_note, tmp_vault)
+    _write_timestamps(transcript, "2026-09-07T20:00:00Z", "2026-09-09T20:00:00Z")
+
+    content = _upgrade(session_note, tmp_vault)
+
+    frontmatter = _assert_generated_at(content)
+    assert frontmatter.count("\ngenerated_at:") == 1
+    assert frontmatter.count("\ndate_span:") == 1
+    assert 'date_span: "2026-09-07 to 2026-09-09"' in frontmatter
+    assert content.count("> Spans") == 1
+    assert MULTI_DAY_SPAN not in content
+
+    _write_timestamps(transcript, "2026-09-07T20:00:00Z", "2026-09-07T22:00:00Z")
+    content = _upgrade(session_note, tmp_vault)
+    assert "date_span:" not in _assert_generated_at(content)
+    assert "> Spans" not in content
+
+
+def test_snapshot_summary_has_generation_time_only(session_note, tmp_vault, transcript, denver_tz):
+    session_note.write_text(
+        session_note.read_text(encoding="utf-8").replace("type: claude-session", "type: claude-snapshot"),
+        encoding="utf-8",
+    )
+    _write_timestamps(transcript, "2026-09-07T20:00:00Z", "2026-09-10T20:00:00Z")
+
+    content = _upgrade(session_note, tmp_vault)
+
+    assert "date_span:" not in _assert_generated_at(content)
+    assert "> Spans" not in content
+
+
+def test_transcript_date_span_reads_both_ends_of_large_file(transcript, denver_tz):
+    transcript.write_text(
+        "not JSON\n"
+        + _record("user", "first", "2026-09-07T20:00:00Z")
+        + _record("user", "x" * (512 * 1024), "2026-09-08T20:00:00Z")
+        + _record("assistant", "last", "2026-09-10T20:00:00Z")
+        + '["not a record"]\n{"timestamp": "invalid"}\n',
+        encoding="utf-8",
+    )
+
+    assert utils._transcript_date_span("session") == MULTI_DAY_SPAN
+
+
+def test_transcript_date_span_ignores_missing_file_and_garbage(transcript, monkeypatch):
+    assert utils._transcript_date_span("session") is None
+    transcript.write_bytes(b'garbage\n\xff\n{"message": {"timestamp": "2026-09-07T20:00:00Z"}}\n')
+    assert utils._transcript_date_span("session") is None
+    monkeypatch.setattr(utils, "find_transcript_jsonl", lambda session_id: None)
+    assert utils._transcript_date_span("session") is None
+
+
+def test_context_brief_displays_span_in_history_date_cell(session_note, tmp_vault):
+    content = session_note.read_text(encoding="utf-8")
+    session_note.write_text(
+        content.replace("status: auto-logged\n", f'status: summarized\ndate_span: "{MULTI_DAY_SPAN}"\n')
+        .split("## Summary\n", 1)[0] + SUMMARY,
+        encoding="utf-8",
+    )
+    brief = utils.build_context_brief(str(tmp_vault), "claude-sessions", "claude-insights", "test-project")
+
+    assert f"| 1 | 2026-09-07 (spans {MULTI_DAY_SPAN}) | 15m | {SUMMARY_TITLE} | develop |" in brief
