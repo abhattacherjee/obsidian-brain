@@ -128,7 +128,7 @@
           },
           {
             "label": "vault-doctor",
-            "sub": "13 pluggable checks",
+            "sub": "14 pluggable checks",
             "color": "#EC4899"
           },
           {
@@ -839,6 +839,15 @@
             "scripts/vault_doctor_checks/wiki_pages.py"
           ],
           "purpose": "Health of the LLM wiki's pages under <wiki_folder>/queries/ (#396). Default sweep (OPT_IN False); DEFAULT_WINDOW_DAYS 9999. Reads the config file at call time from Path.home(): a missing file means the defaults; a corrupt config, an invalid wiki_folder or a queries/ folder (or subfolder) that cannot be read raises (crashed check, exit 2); a wiki that is turned off, a folder that does not exist, or an empty wiki (no indexed pages, no index.md, no index-*.md typed claude-wiki-index) reports nothing. A vault path that is not the configured vault_path (--vault or OBSIDIAN_BRAIN_VAULT; compared after expanduser and resolve) is skipped with one stderr line, because the check syncs the shared index of the configured vault. Lists the pages first, so an unreadable folder raises before the sync can drop its rows, then syncs the vault index (ensure_index on indexed_folders(strict=True)). Lists memory files at most once per scan, on the first page that cites memory, and passes the listing to every wiki.stale call. Drops wiki.stale's newer: reasons before building rows (#440): they come from a loose top-5 OR search, and /vault-ask still uses them to refresh; a page whose only reasons are newer: gets no row. Per page: stale (changed: or unverifiable: reasons), broken-source (missing: reasons), reviewed-stale (replaces stale for reviewed pages) and page-unreadable (shown even under --project). No row for filed_by: auto or for pages no note links to (#440). These rows are report-only: extra.unresolved, confidence 0.0, so --min-confidence above 0.0 hides every row except index-drift. Once for the wiki: index-drift (confidence 1.0) when the index files differ from wiki.render_wiki_index; apply backs up index.md and index-*.md under <backup_root>/wiki-pages/<stamp>/ and calls rebuild_wiki_index under the note_writer lock (<wiki_folder>/..wiki.ob-lock), skipped if the lock is held; an error result keeps backup_path when the backup was taken."
+        },
+        {
+          "id": "check-backup-freshness",
+          "name": "backup-freshness",
+          "kind": "module",
+          "files": [
+            "scripts/vault_doctor_checks/backup_freshness.py"
+          ],
+          "purpose": "Report-only check (#356), default sweep: reads <backup home>/backup-status.json and reports backup-stale (lastSnapshotEpoch older than 36 h, missing, not an int, or more than 300 s in the future), drill-stale (lastRestoreDrill older than 10 days, not ok, or malformed), never-ran (the restic env file exists but no status file does) and status-unreadable. Silent when neither file exists. Every row is unresolved at confidence 0.0."
         }
       ]
     },
@@ -1378,6 +1387,15 @@
           "kind": "datastore",
           "files": [],
           "purpose": "~/.claude/backups/memory-moved-<YYYYMMDD-HHMMSS>-<project dir>/ (0700), one per /memory-consolidate apply run: run.json (state as a progress marker, plan, planned entries with their sha256, refused, written, moved, baseline, sizes), manifest.json (every file and symlink under full-copy/), full-copy/ (the whole memory store before the move) and moved/<slug>.md (each moved or retired original). The dir is built as <dir>.tmp-<random> and renamed when complete, so a dir that exists is complete; a leftover .tmp- dir is a stopped copy and is ignored. A run never reuses an existing dir; apply --resume <dir> re-runs the same steps. One lock per store, <backup root>/.memory-consolidate-<project dir>.lock, keeps two runs apart."
+        },
+        {
+          "id": "db-backup-status",
+          "name": "backup-status.json",
+          "kind": "datastore",
+          "files": [
+            "hooks/vault_backup.py"
+          ],
+          "purpose": "~/.claude/obsidian-brain/backup/backup-status.json (0600, temp file + rename, read-merge-write): lastSnapshotEpoch from the backup and lastRestoreDrill {epoch, ok, rows, md_count, snapshot_age_h} from a passing drill, or {epoch, ok: false, exit, reason} from a failed one. The same 0700 folder holds dump/ (vault-index.db and backup-meta.json, what restic backs up), backup.lock and the two jobs' error logs. Read by the backup-freshness vault-doctor check."
         }
       ]
     },
@@ -1440,6 +1458,30 @@
             "scripts/test-security.sh"
           ],
           "purpose": "Runs the security regression suite (path containment, secret scrub, temp-path safety) with OB_HOOKS_DIR=hooks."
+        },
+        {
+          "id": "ops-vault-backup",
+          "name": "vault_backup.py",
+          "kind": "ops",
+          "files": [
+            "hooks/vault_backup.py"
+          ],
+          "purpose": "Restic backup and restore drill (#356). backup: VACUUM INTO a checked copy of the index DB (integrity_check ok, pages > 0, four tables), write backup-meta.json (row counts of the copy, note count, sha256 of up to 5 notes older than a day), restic backup of the dump, the vault and the config with --host obsidian-brain, forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune, record lastSnapshotEpoch, then post the success (or partial, restic exit 3) notice with the repo size. drill: snapshot at most 48 h old, restic restore into a 0700 temp dir, then the restored DB, the non-derivable row counts (exact vs meta, > 0, >= 90% of live), the note count (>= 90% of live) and the sample hashes; records lastRestoreDrill. Credentials go only into restic's own environment; every restic call has a time limit (exit 124) and read-only calls use --no-lock. One flock shared by both jobs (exit 75). Never sends a fail notice: the ops/ wrappers do."
+        },
+        {
+          "id": "ops-backup-wrappers",
+          "name": "ops/ backup wrappers + launchd",
+          "kind": "ops",
+          "files": [
+            "ops/backup-obsidian-brain.sh",
+            "ops/restore-drill-obsidian-brain.sh",
+            "ops/backup-job-common.sh",
+            "ops/install-backup-launchd.sh",
+            "ops/launchd/ai.obsidian-brain.restic-backup.plist",
+            "ops/launchd/ai.obsidian-brain.restore-drill.plist",
+            "ops/README-backup.md"
+          ],
+          "purpose": "launchd entry points (#356): ai.obsidian-brain.restic-backup daily 05:45, ai.obsidian-brain.restore-drill Sunday 06:15. The wrappers run hooks/vault_backup.py, forward SIGTERM to it, and post --outcome fail --no-repo-stats through restic-notify.py from a trap on EXIT for any non-zero exit (127 included). install-backup-launchd.sh renders __REPO__/__HOME__, refuses a worktree checkout, and boots each job out and back in; it is the boot-doctor restart_command."
         }
       ]
     }
@@ -2825,6 +2867,38 @@
       ]
     },
     {
+      "id": "restic-backup-drill",
+      "name": "Off-machine backup and weekly restore drill",
+      "description": "launchd runs the backup daily and the drill weekly (#356). Success notices come from Python; fail notices from the shell wrapper's EXIT trap. vault-doctor reads the status file to show a job that stopped.",
+      "steps": [
+        {
+          "from": "ops-backup-wrappers",
+          "to": "ops-vault-backup",
+          "label": "run backup | drill (SIGTERM forwarded)"
+        },
+        {
+          "from": "ops-vault-backup",
+          "to": "db-index",
+          "label": "VACUUM INTO a checked copy"
+        },
+        {
+          "from": "ops-vault-backup",
+          "to": "db-vault",
+          "label": "restic backup of notes + dump + config"
+        },
+        {
+          "from": "ops-vault-backup",
+          "to": "db-backup-status",
+          "label": "lastSnapshotEpoch / lastRestoreDrill"
+        },
+        {
+          "from": "check-backup-freshness",
+          "to": "db-backup-status",
+          "label": "stale after 36 h / 10 days"
+        }
+      ]
+    },
+    {
       "id": "retro-autosave-decision",
       "name": "/retro --ship save-mode decision",
       "description": "Under --ship, /retro asks retro_autosave.py whether the save and filing questions may be skipped, from the save-gate rubber-stamp rate (#516, claude-code-config#708). Fail-closed: any error is ask.",
@@ -3106,6 +3180,56 @@
       "name": "OBSIDIAN_BRAIN_CAPTURE_DISABLED",
       "default": "(unset)",
       "purpose": "Set to 1 to stop launch() and sweep() from starting capture workers. The test suite sets it for every test so no hook spawns a real claude -p."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_HOME",
+      "default": "~/.claude/obsidian-brain/backup",
+      "purpose": "Folder for the backup's dump, status file, lock and logs (#356)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_ENV",
+      "default": "~/.config/restic/obsidian-brain.env",
+      "purpose": "Restic env file (owner-only; RESTIC_REPOSITORY, RESTIC_PASSWORD, B2_ACCOUNT_ID, B2_ACCOUNT_KEY). Also read by the backup-freshness check."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_RESTIC_NOTIFY",
+      "default": "~/.config/restic/restic-notify.py",
+      "purpose": "Discord notifier used by the backup jobs."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_RESTIC_NOTIFY_LOG",
+      "default": "~/.config/restic/notify.err.log",
+      "purpose": "The notifier's own log, read to spot a lost post."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_CONFIG",
+      "default": "~/.claude/obsidian-brain-config.json",
+      "purpose": "Config file the backup reads vault_path from and backs up."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_RESTIC_LIMIT_S",
+      "default": "3600",
+      "purpose": "Time limit per restic call (exit 124)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_MAX_AGE_HOURS",
+      "default": "48",
+      "purpose": "Oldest snapshot the restore drill accepts (exit 7)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_LOCK_WAIT_S",
+      "default": "3600",
+      "purpose": "How long a job waits for the other to release backup.lock (exit 75)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_PYTHON",
+      "default": "python3",
+      "purpose": "Interpreter the ops/ wrappers run vault_backup.py with."
+    },
+    {
+      "name": "RESTIC_RUN_SOURCE",
+      "default": "scheduled",
+      "purpose": "manual marks a hand run in the Discord notice."
     }
   ],
   "design": {
