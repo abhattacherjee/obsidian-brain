@@ -124,7 +124,8 @@ def test_step_7_5_auto_files_without_asking_except_three_kinds():
     for kind in ("adds a hook", "`CLAUDE.md`", "`AGENTS.md`", "global rule", "`settings.json`"):
         assert kind in auto, kind
     assert "still go through `AskUserQuestion`" in auto
-    assert "gh issue list --state open --search" in auto
+    assert "gh issue list --repo <owner/repo> --state open --search" in auto
+    assert "pass the same `--repo` to `gh issue create`" in auto
     assert "Every item is still traced in step 4 and the gate clears in step 5" in auto
 
 
