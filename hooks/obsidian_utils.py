@@ -6971,12 +6971,14 @@ def _summary_note_type(raw_lines: list[str]) -> str:
 
 
 def _snapshot_capture_time(raw_lines: list[str], note_path: str) -> datetime.datetime | None:
-    """Prefer the recorded instant, falling back to the end of the local filename second."""
+    """Prefer frontmatter over the filename and use the end of whole seconds."""
     header = [line.rstrip("\r\n") for line in raw_lines[:30]]
     # A long frontmatter block can extend beyond the 30-line read window.
     if header[:1] == ["---"] and ("---" in header[1:] or len(header) == 30):
         captured_at = _parse_ts_aware(parse_frontmatter_field("\n".join(header), "captured_at"))
         if captured_at is not None:
+            if captured_at.microsecond == 0:
+                return captured_at.replace(microsecond=999999)
             return captured_at
 
     match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})-.*-snapshot-(\d{6})\.md", os.path.basename(note_path))

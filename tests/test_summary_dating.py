@@ -2,9 +2,11 @@
 
 import datetime
 import hashlib
+import io
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -163,6 +165,20 @@ def test_filename_fallback_uses_end_of_local_second(tmp_path, transcript, denver
     assert _prepare(note)["user_msgs"] == ["same second"]
 
 
+@pytest.mark.parametrize(("fraction", "microsecond"), [("", 999999), (".500", 500000)])
+def test_captured_at_cut_keeps_same_second_record(tmp_path, transcript, fraction, microsecond):
+    note = _write_snapshot(tmp_path / "snapshot.md", f"2026-11-28T09:34:42{fraction}-07:00")
+    cutoff = utils._snapshot_capture_time(note.read_text(encoding="utf-8").splitlines(), str(note))
+    assert cutoff is not None
+    assert cutoff.microsecond == microsecond
+    transcript.write_text(
+        _record("user", "same second", "2026-11-28T16:34:42.500Z")
+        + _record("user", "next second", "2026-11-28T16:34:43.000Z"),
+        encoding="utf-8",
+    )
+    assert _prepare(note)["user_msgs"] == ["same second"]
+
+
 def test_no_capture_time_uses_raw_section_without_parsing(tmp_path, three_days, monkeypatch):
     note = _write_snapshot(tmp_path / "renamed.md")
     with note.open("a", encoding="utf-8") as f:
@@ -219,6 +235,39 @@ def test_hook_writes_capture_time_after_date(monkeypatch):
         captured_at="2026-11-28T09:34:42-07:00",
     )
     assert "\ndate: 2026-11-28\ncaptured_at: 2026-11-28T09:34:42-07:00\n" in note
+
+
+def test_snapshot_run_writes_capture_time_matching_date_and_filename(
+    tmp_path, tmp_vault, mock_config, monkeypatch, denver_tz,
+):
+    class FixedDateTime(datetime.datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 11, 28, 23, 59, 58, 500000)
+
+    monkeypatch.setattr(snapshot, "datetime", SimpleNamespace(datetime=FixedDateTime, date=datetime.date))
+    monkeypatch.setattr(snapshot, "load_config", lambda: mock_config)
+    monkeypatch.delenv(utils.WORKER_ENV_VAR, raising=False)
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    transcript = home / ".claude" / "projects" / "test-project" / "shared.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(_record("user", "Save my work", "2026-11-29T06:59:57Z"), encoding="utf-8")
+    payload = {"session_id": "shared", "transcript_path": str(transcript)}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+
+    snapshot._run()
+
+    note, = (tmp_vault / "claude-sessions").glob("*.md")
+    content = note.read_text(encoding="utf-8")
+    captured_at = utils.parse_frontmatter_field(content, "captured_at")
+    assert captured_at is not None
+    instant = datetime.datetime.fromisoformat(captured_at)
+    assert instant.utcoffset() is not None
+    local = instant.astimezone()
+    assert local.date().isoformat() == utils.parse_frontmatter_field(content, "date")
+    assert note.name.endswith(f"-snapshot-{local:%H%M%S}.md")
 
 
 def test_aware_parser_handles_naive_epoch_and_invalid_values():
