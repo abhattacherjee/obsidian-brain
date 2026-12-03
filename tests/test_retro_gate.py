@@ -636,3 +636,29 @@ class TestRetroGateTraces:
         result = _run_hook({"session_id": SID, "stop_hook_active": False}, self._tmp_home)
         assert result.stdout.strip() == ""
         assert not sentinel.exists()
+
+
+class TestRetroGateEveryExitPathIsZero:
+    """#516: the auto-save path leaves the gate untouched; pin that every
+    remaining exit path still exits 0 with no block. Import failure, capture
+    workers and Codex hosts are pinned in test_hook_import_guard.py,
+    test_capture_guard.py and test_codex_lifecycle_skip.py."""
+
+    @pytest.mark.parametrize("stdin", ["", "[]", '"text"', "42", "null", "{}",
+                                       '{"session_id": ""}', '{"session_id": null}'])
+    def test_inputs_with_nothing_to_gate(self, tmp_path, stdin):
+        env = {**os.environ, "HOME": str(tmp_path)}
+        result = subprocess.run([sys.executable, str(HOOK_SCRIPT)], input=stdin,
+                                capture_output=True, text=True, env=env, timeout=30)
+        assert result.returncode == 0
+        assert result.stdout == ""
+
+    def test_internal_exception_fails_open(self, tmp_path):
+        # A non-string session id reaches the sentinel lookup, which raises;
+        # the hook's catch-all must turn that into a silent exit 0.
+        env = {**os.environ, "HOME": str(tmp_path)}
+        result = subprocess.run([sys.executable, str(HOOK_SCRIPT)],
+                                input=json.dumps({"session_id": ["not", "a", "string"]}),
+                                capture_output=True, text=True, env=env, timeout=30)
+        assert result.returncode == 0
+        assert result.stdout == ""

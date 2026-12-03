@@ -2,7 +2,7 @@
 name: retro
 description: "Generates honest session retrospectives analyzing what worked, what didn't, key learnings, and actionable process improvements. Use when: (1) /retro command at end of session, (2) user wants to reflect on session quality and outcomes."
 metadata:
-  version: 1.4.0
+  version: 1.5.0
 ---
 
 # Retro — Generate Honest Session Retrospective
@@ -10,6 +10,10 @@ metadata:
 Analyze the current conversation candidly and save a structured retrospective to the Obsidian vault. The goal is honest reflection — not self-congratulation — so future sessions can improve.
 
 **Tools needed:** Bash, Read, Write
+
+## Arguments
+
+`/retro` takes one optional argument, `--ship`. `/ship-issue` passes it from its Phase 10 (#516). Match it only as a whole argument. With `--ship`, Step 1b decides whether this retro may save and file without asking (`MODE=auto`). Without it, `MODE=ask` and every step runs exactly as written.
 
 ## Procedure
 
@@ -71,6 +75,42 @@ If the file does not exist or is invalid JSON, tell the user:
 > Config not found. Please run `/obsidian-setup` first to configure your Obsidian vault.
 
 Stop here if config is missing.
+
+### Step 1b — Decide the save mode (only with `--ship`)
+
+Without `--ship`, set `MODE=ask`, run nothing here and go to Step 2.
+
+With `--ship`, run this as a command of its own:
+
+```bash
+cd '<REPO_ROOT>'
+HOOKS=$(python3 -c "
+import glob, json, os, re
+def _ob_hooks():
+    try:
+        for _m in json.load(open(os.path.expanduser('~/.claude/plugins/known_marketplaces.json'))).values():
+            _s = _m.get('source') if isinstance(_m, dict) else None
+            if not (isinstance(_s, dict) and _s.get('source') == 'directory'):
+                continue
+            _i = _m.get('installLocation') if isinstance(_m, dict) else None
+            if not (isinstance(_i, str) and os.path.isabs(_i)):
+                continue
+            _h = os.path.join(_i, 'hooks')
+            if os.path.isfile(os.path.join(_h, 'obsidian_utils.py')):
+                return _h
+    except Exception:
+        pass
+    _c = [_d for _d in glob.glob(os.path.expanduser('~/.claude/plugins/cache/*/obsidian-brain/*/hooks')) if re.fullmatch('[0-9]+([.][0-9]+)*', _d.split('/')[-2])]
+    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split('/')[-2].split('.')], _p), default='hooks')
+print(_ob_hooks())
+")
+if ! test -f "$HOOKS/retro_autosave.py"; then echo '{"mode": "ask", "reason": "no-decide-helper", "n": null, "stamps": null}'; exit 0; fi
+python3 "$HOOKS/retro_autosave.py" decide < /dev/null || echo '{"mode": "ask", "reason": "decide-failed", "n": null, "stamps": null}'
+```
+
+Print its output line to the user. `MODE=auto` only when the output is exactly one JSON line whose `mode` is `auto`. Anything else (two lines, no line, bad JSON, `mode` `ask`) is `MODE=ask`. Keep the line's `reason`, `n` and `stamps` for Step 8.
+
+`decide` reads the save-gate rubber-stamp count from `factory-metrics.py retro-gates` over the last 60 days (claude-code-config#708). It answers `auto` while at least 95% of at least 100 retros were a plain "save". Once it has said `auto`, it keeps saying so until the rate drops below 90%. Below 100 retros, below 90%, or on any error, it answers `ask`. Config key `retro_autosave_metrics` names another metrics script; the default is `~/.claude/factory/metrics/scripts/factory-metrics.py`. Without that script, `/retro --ship` always asks.
 
 ### Step 2 — Validate vault access
 
@@ -329,7 +369,9 @@ The Step 3a bundle already carries the cached session context as `bundle["_ctx"]
 
 ### Step 6 — Show preview and ask for edits
 
-Present the full note to the user including frontmatter:
+**`MODE=auto` (from Step 1b):** do not print the preview and do not ask. Print the discovery-errors warning below if there is one, then go straight to Step 7. Step 8 posts the note's path so it can be read later. The preview is left out on purpose: `retro-gates.py` counts a printed preview as a pending save question.
+
+**`MODE=ask`:** present the full note to the user including frontmatter:
 
 ```
 ---
@@ -509,7 +551,9 @@ python3 "$HOOKS/retro_trace.py" items '<NOTE_PATH>'
    - **Concrete deliverable** — a code change, doc edit, new flag, or SKILL.md section with a definable "done" state. If this project tracks work in an issue tracker, file it there (with `gh issue create`, sub-classified by target repo); otherwise record it wherever the project tracks TODOs.
    - **Behavioral discipline** — a do/don't-next-time rule ("verify before claiming X", "grep before citing Y"). Trackers don't enforce behavior; durable notes do. If a persistent memory index is available (e.g. Claude Code's `MEMORY.md`), add or extend an entry there — prefer an `## Update (date)` section on an existing entry over a duplicate; otherwise capture it as a vault insight with `/compress`.
    - **Skip / already covered** — informational learnings that aren't actionable, plus anything already tracked elsewhere (cite the artifact). Most **Key Learnings** belong here unless genuinely actionable; do not manufacture issues from informational insights.
-3. **Confirm via an in-turn tool, then file.** Surface the proposed classification (each item → bucket → target) and get the user's go-ahead **using `AskUserQuestion`** — do *not* end your turn to ask, because the Step 7 gate will block a turn-end before classification is done. In a non-interactive / auto-run context, file the clear-cut items directly and surface only judgment calls (which repo, which priority) for a one-line confirm; never skip tracking. After filing **2 or more** issues, run `/github-board:triage-issues` (when available) for labels/priority. An item the user **declines** is still an outcome: it gets the trace `skipped: user declined` in step 4.
+3. **Confirm via an in-turn tool, then file.** Surface the proposed classification (each item → bucket → target) and get the user's go-ahead **using `AskUserQuestion`** — do *not* end your turn to ask, because the Step 7 gate will block a turn-end before classification is done. In a non-interactive / auto-run context, file the clear-cut items directly and surface only judgment calls (which repo, which priority) for a one-line confirm; never skip tracking.
+
+   **`MODE=auto` (from Step 1b):** file every item as proposed, with no question, except an item that adds a hook, adds or changes a `CLAUDE.md`, `AGENTS.md` or other global rule, or changes a `settings.json`. Those still go through `AskUserQuestion`, one question for all of them. Before each `gh issue create`, search open issues (`gh issue list --state open --search "<key words>"`) and trace an existing match instead of filing a duplicate. Every item is still traced in step 4 and the gate clears in step 5 exactly as in `MODE=ask`. After filing **2 or more** issues, run `/github-board:triage-issues` (when available) for labels/priority. An item the user **declines** is still an outcome: it gets the trace `skipped: user declined` in step 4.
 4. **Write each item's tracking back into the note (#470).** Build one JSON entry per Process Improvements item whose `trace` is null:
    - filed as a GitHub issue: `{"item": N, "kind": "issue", "ref": "owner/repo#123"}` (owner, repo and number from the URL `gh issue create` printed). The item stays `- [ ]` and the ref goes into the note's `tracked_issues` frontmatter, so `/check-items` can offer the tick once the issue closes;
    - a memory entry: `{"item": N, "kind": "memory", "stem": "<memory file name without .md>", "note": "new"}` (or `"note": "Update YYYY-MM-DD"` for an `## Update` section);
@@ -637,7 +681,7 @@ ls -l '<NOTE_PATH>'
 
 If `ls` fails, or Step 7 never printed an `OK:` line, the note was not saved. Say so, show the error, and do **not** print the confirmation below. Never print "saved" without this check.
 
-Otherwise print:
+Otherwise print the block below. In `MODE=auto`, add this line after the `Exists:` line: `> - Saved without a prompt: <reason> (<stamps> of <n> plain saves in 60 days)`, with the values from Step 1b.
 
 > **Retrospective saved!**
 > - File: `<NOTE_PATH>` (the path from note_writer's `OK:` line)

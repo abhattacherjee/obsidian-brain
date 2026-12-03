@@ -327,6 +327,8 @@ Machine-local config at `~/.claude/obsidian-brain-config.json`:
 
 The four `lessons_*`/`project_repos` keys belong to the retro lessons rollup. `lessons_recent_days` sets the ranking window and the dormant cut-off; `lessons_concurrency` caps parallel Haiku calls (1 to 16). `project_repos` (project → `owner/repo`, used by `match` and issue filing) is optional: without it the repo comes from the `origin` remote of `<workspace root>/<project>`. `lessons_enabled` set to `false` turns off the `/retro` background update, the `/standup` offer to run `/lessons`, and `/lessons` itself.
 
+`retro_autosave_metrics` (optional, not in the example above) is the absolute path of the metrics script `/retro --ship` reads to decide whether it may save without asking (#516). The default is `~/.claude/factory/metrics/scripts/factory-metrics.py`. Without that script, `/retro --ship` always asks.
+
 ### Environment Variables
 
 | Variable | Default | Description |
