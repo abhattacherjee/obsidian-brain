@@ -3,7 +3,7 @@
   "displayName": "Obsidian Brain",
   "version": "3.12.1",
   "tagline": "A Claude Code plugin that turns an Obsidian vault into a persistent brain across sessions — auto-logging, curated knowledge capture, snapshot-on-compact, and fast cross-project recall, all via direct filesystem writes.",
-  "lastUpdated": "2026-11-28",
+  "lastUpdated": "2026-12-02",
   "repository": "https://github.com/abhattacherjee/obsidian-brain",
   "defaultBranch": "main",
   "techStack": {
@@ -1028,7 +1028,7 @@
           "files": [
             "skills/retro/SKILL.md"
           ],
-          "purpose": "CAPTURE. Honest session retrospective pulling prior-session snapshots/insights as first-class evidence via gather_session_evidence. Step 3a detects a compact boundary in the active conversation (continuation preamble + cited transcript path) and recovers the prior session id to pass as also_session_ids (#184), validating each candidate against a strict id-shape regex before it reaches the vault scan. When gather_session_evidence returns prior claude-retro notes, Step 3a scopes the retrospective to the arc after the most recent one by bundle['prior_retro_key'] — a boundary marker, deliberately excluded from the per-snapshot coverage rule (#285). The Scope line names that key (#329). Step 7.6 starts retro_rollup.py update --note in the background (nohup, stdin closed) and prints one line; no prompt, no wait, skipped when lessons_enabled is false (#475)."
+          "purpose": "CAPTURE. Honest session retrospective pulling prior-session snapshots/insights as first-class evidence via gather_session_evidence. Step 3a detects a compact boundary in the active conversation (continuation preamble + cited transcript path) and recovers the prior session id to pass as also_session_ids (#184), validating each candidate against a strict id-shape regex before it reaches the vault scan. When gather_session_evidence returns prior claude-retro notes, Step 3a scopes the retrospective to the arc after the most recent one by bundle['prior_retro_key'] — a boundary marker, deliberately excluded from the per-snapshot coverage rule (#285). The Scope line names that key (#329). Step 7.6 starts retro_rollup.py update --note in the background (nohup, stdin closed) and prints one line; no prompt, no wait, skipped when lessons_enabled is false (#475). With --ship (from /ship-issue Phase 10, #516), Step 1b runs retro_autosave.py decide; on mode auto it saves with no preview or save prompt, files Process Improvements as proposed (items that add a hook, a CLAUDE.md/AGENTS.md or global rule, or a settings.json change still ask), traces every item so the Step 7 gate clears as usual, and Step 8 names the decision. A missing or failing helper reads as ask."
         },
         {
           "id": "sk-lessons",
@@ -1226,6 +1226,15 @@
             "hooks/lessons_notes.py"
           ],
           "purpose": "note_filename, render_note (type claude-lesson, tags claude/lesson + claude/project/*), read_snooze (snoozed_until carries over), write_if_changed (atomic, only when bytes differ), and the text/JSON report. Frontmatter and report carry tracking_source (trace, filed, match or none). set_snooze edits only the snoozed_until frontmatter line (clearing writes null, the shape render_note writes); report members carry date."
+        },
+        {
+          "id": "retro-autosave-cli",
+          "name": "retro_autosave.py",
+          "kind": "cli",
+          "files": [
+            "hooks/retro_autosave.py"
+          ],
+          "purpose": "CLI: decide [--metrics PATH] [--state PATH] [--now ISO] (#516). /retro --ship runs it in Step 1b. It runs factory-metrics.py retro-gates --since <UTC date 60 days back> --json (config key retro_autosave_metrics, default ~/.claude/factory/metrics/scripts/factory-metrics.py; a relative path is never run), reads the save gate's integer n and stamps (never the rounded rate) and prints one JSON line {mode, reason, n, stamps}. auto while stamps/n >= 95% over n >= 100 retros; ask below 90% or under 100 retros; between 90% and 95% it keeps the last answer from a latch file (retro-autosave-state.json in the secure workdir, 0o600, temp + rename). Every metrics error answers ask and leaves the latch untouched; data outcomes exit 0, a bad --now exits 2. One RetroAutosave line per decision goes to the hook log. The rule is claude-code-config#708."
         }
       ]
     },
@@ -2802,6 +2811,38 @@
           "from": "memory-consolidate-cli",
           "to": "search-vault",
           "label": "expected note among hits (log_access=False)"
+        }
+      ]
+    },
+    {
+      "id": "retro-autosave-decision",
+      "name": "/retro --ship save-mode decision",
+      "description": "Under --ship, /retro asks retro_autosave.py whether the save and filing questions may be skipped, from the save-gate rubber-stamp rate (#516, claude-code-config#708). Fail-closed: any error is ask.",
+      "steps": [
+        {
+          "from": "sk-retro",
+          "to": "retro-autosave-cli",
+          "label": "Step 1b: decide (only with --ship)"
+        },
+        {
+          "from": "retro-autosave-cli",
+          "to": "load-config",
+          "label": "retro_autosave_metrics override"
+        },
+        {
+          "from": "retro-autosave-cli",
+          "to": "db-secure-workdir",
+          "label": "latch read; write on rate-high, rate-low or too-few"
+        },
+        {
+          "from": "retro-autosave-cli",
+          "to": "db-hook-log",
+          "label": "one RetroAutosave line per decision"
+        },
+        {
+          "from": "sk-retro",
+          "to": "retro-gate-sentinel",
+          "label": "the gate arms and clears as in ask mode"
         }
       ]
     }
