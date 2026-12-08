@@ -3,7 +3,7 @@
   "displayName": "Obsidian Brain",
   "version": "3.12.1",
   "tagline": "A Claude Code plugin that turns an Obsidian vault into a persistent brain across sessions — auto-logging, curated knowledge capture, snapshot-on-compact, and fast cross-project recall, all via direct filesystem writes.",
-  "lastUpdated": "2026-12-03",
+  "lastUpdated": "2026-12-08",
   "repository": "https://github.com/abhattacherjee/obsidian-brain",
   "defaultBranch": "main",
   "techStack": {
@@ -1216,7 +1216,7 @@
           "files": [
             "hooks/lessons_group.py"
           ],
-          "purpose": "star_lessons (greedy disjoint stars over confirmed edges, spanning >= 2 notes), assign_ids (reuse an id at half overlap; record merged_into / split_from), lesson_tracking (most frequent member trace), classify (sessions, recent sessions, dormant, bucket raise/file/didnt_hold/rule_not_followed/quiet), rank_key."
+          "purpose": "star_lessons (greedy disjoint stars over confirmed edges, spanning >= 2 notes), assign_ids (reuse an id at half overlap; record merged_into / split_from), lesson_tracking (the member trace on 2+ members that no other trace ties, else none: a single member's trace or a tie is not lesson-level tracking, #562), classify (sessions, recent sessions, dormant, bucket raise/file/didnt_hold/rule_not_followed/quiet), rank_key."
         },
         {
           "id": "lessons-match",
