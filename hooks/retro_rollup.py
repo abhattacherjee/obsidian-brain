@@ -496,7 +496,8 @@ def _match_tracking(match) -> dict | None:
 
 
 def _wants_match(state: dict, lid: str, rec: dict) -> bool:
-    """A lesson is matched only when nothing else tracks it: no member trace, no filed or pending issue."""
+    """A lesson is matched only when it has no tracking from member traces (see
+    ``lesson_tracking``) and no filed or pending issue."""
     tracking = rec.get("tracking")
     if tracking and tracking.get("source") != "match":
         return False

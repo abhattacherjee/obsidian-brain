@@ -87,9 +87,10 @@ def lesson_tracking(members: list[str], items: dict[str, dict],
                     previous: dict | None = None) -> dict | None:
     """Choose a uniquely most frequent trace shared by at least two members.
 
-    A single member's trace or a tie provides insufficient evidence for the
-    whole lesson. Those lessons fall to the gated matcher in retro_rollup.py
-    (``match``, #473).
+    One member's trace, or a tie, is not evidence about the whole lesson, so
+    this returns None. ``regroup`` in retro_rollup.py then uses a filed issue,
+    else the lesson's stored match from the gated matcher (#473), else leaves
+    the lesson untracked.
 
     ``since`` is sticky: when ``previous`` tracks the same kind and ref and has a
     ``since``, keep it. Backfill copies a trace into older retros, which would
