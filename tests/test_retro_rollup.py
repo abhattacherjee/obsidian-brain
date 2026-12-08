@@ -315,10 +315,19 @@ def _trace_items(vault, name, item_trace):
     p.write_text("\n".join(out))
 
 
+def _add_traced_grep_member(vault, trace):
+    name = "2026-10-22-retro-d4.md"
+    item = "Grep each caller first RULE-B"
+    note(vault, name, "2026-10-22", "p3", [item])
+    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": trace})
+    _trace_items(vault, name, {item: trace})
+
+
 def test_refresh_tracking_reads_milestone_priority_and_dates(env, monkeypatch, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md",
-                 {"Run preflight alone RULE-A": "[o/r#5](https://github.com/o/r/issues/5)"})
+    trace = "[o/r#5](https://github.com/o/r/issues/5)"
+    _trace_items(vault, "2026-10-01-retro-a1.md", {"Run preflight alone RULE-A": trace})
+    _trace_items(vault, "2026-10-08-retro-b2.md", {"Never chain preflight and commit RULE-A": trace})
     assert run(base, "update") == 0
 
     def gh(args):
@@ -340,8 +349,9 @@ def test_refresh_tracking_reads_milestone_priority_and_dates(env, monkeypatch, c
 
 def test_refresh_tracking_gh_error_keeps_old_fields_exit_1(env, monkeypatch, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md",
-                 {"Run preflight alone RULE-A": "[o/r#5](https://github.com/o/r/issues/5)"})
+    trace = "[o/r#5](https://github.com/o/r/issues/5)"
+    _trace_items(vault, "2026-10-01-retro-a1.md", {"Run preflight alone RULE-A": trace})
+    _trace_items(vault, "2026-10-08-retro-b2.md", {"Never chain preflight and commit RULE-A": trace})
     assert run(base, "update") == 0
     s = state_of(state)
     s["tracking"]["issue:o/r#5"] = {"exists": True, "state": "OPEN", "milestone": "old", "priority": None,
@@ -356,7 +366,7 @@ def test_refresh_tracking_gh_error_keeps_old_fields_exit_1(env, monkeypatch, cap
 
 def test_refresh_tracking_missing_memory_sets_gone(env, monkeypatch):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_gone`"})
+    _add_traced_grep_member(vault, "memory `feedback_gone`")
     assert run(base, "update") == 0
     import memory_sources
     monkeypatch.setattr(memory_sources, "memory_sources", lambda host, *a, **k: [])
@@ -367,15 +377,44 @@ def test_refresh_tracking_missing_memory_sets_gone(env, monkeypatch):
 
 def test_backfill_dry_run_writes_nothing(env, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md",
-                 {"Run preflight alone RULE-A": "[o/r#5](https://github.com/o/r/issues/5)"})
+    trace = "[o/r#5](https://github.com/o/r/issues/5)"
+    _trace_items(vault, "2026-10-01-retro-a1.md", {"Run preflight alone RULE-A": trace})
+    _trace_items(vault, "2026-10-08-retro-b2.md", {"Never chain preflight and commit RULE-A": trace})
     assert run(base, "update") == 0
     before = retro_bytes(vault)
     capsys.readouterr()
     assert run(base, "backfill") == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["mode"] == "dry-run" and result["planned"] == 2
+    assert result["mode"] == "dry-run" and result["planned"] == 1
     assert retro_bytes(vault) == before
+
+
+def test_single_member_trace_gives_no_tracking_and_no_backfill_plan(env, capsys):
+    vault, state, base = env
+    _trace_items(vault, "2026-10-01-retro-a1.md",
+                 {"Run preflight alone RULE-A": "memory `feedback_preflight`"})
+    assert run(base, "update") == 0
+    lid, lesson = lesson_of(state, "Follow rule A")
+    assert lesson["tracking"] is None and lesson["classify"]["bucket"] == "file"
+    capsys.readouterr()
+    assert run(base, "backfill") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert all(row["lesson"] != lid for row in result["plan"])
+
+
+def test_two_single_traces_give_no_tracking(env, capsys):
+    vault, state, base = env
+    _trace_items(vault, "2026-10-01-retro-a1.md",
+                 {"Run preflight alone RULE-A": "memory `feedback_preflight`"})
+    _trace_items(vault, "2026-10-08-retro-b2.md",
+                 {"Never chain preflight and commit RULE-A": "memory `feedback_other`"})
+    assert run(base, "update") == 0
+    lid, lesson = lesson_of(state, "Follow rule A")
+    assert lesson["tracking"] is None and lesson["classify"]["bucket"] == "file"
+    capsys.readouterr()
+    assert run(base, "backfill") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert all(row["lesson"] != lid for row in result["plan"])
 
 
 def _accept(tmp_path, state, ref):
@@ -387,7 +426,7 @@ def _accept(tmp_path, state, ref):
 
 def test_backfill_apply_traces_accepted_and_rerun_changes_nothing(env, tmp_path, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_grep`"})
+    _add_traced_grep_member(vault, "memory `feedback_grep`")
     assert run(base, "update") == 0
     f = _accept(tmp_path, state, "feedback_grep")
     capsys.readouterr()
@@ -402,7 +441,7 @@ def test_backfill_apply_traces_accepted_and_rerun_changes_nothing(env, tmp_path,
 
 def test_backfill_apply_skips_stale_tracking_ref(env, tmp_path, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_grep`"})
+    _add_traced_grep_member(vault, "memory `feedback_grep`")
     assert run(base, "update") == 0
     f = _accept(tmp_path, state, "feedback_other")
     before = retro_bytes(vault)
@@ -415,7 +454,7 @@ def test_backfill_apply_skips_stale_tracking_ref(env, tmp_path, capsys):
 
 def test_backfill_apply_after_note_edit_resolves_by_key(env, tmp_path):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_grep`"})
+    _add_traced_grep_member(vault, "memory `feedback_grep`")
     assert run(base, "update") == 0
     f = _accept(tmp_path, state, "feedback_grep")
     p = vault / "claude-insights" / "2026-10-08-retro-b2.md"
@@ -428,7 +467,7 @@ def test_backfill_apply_after_note_edit_resolves_by_key(env, tmp_path):
 
 def test_backfill_reports_every_untraced_item_with_reason(env, tmp_path, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_grep`"})
+    _add_traced_grep_member(vault, "memory `feedback_grep`")
     (vault / "claude-insights" / "2026-10-20-retro-bad.md").write_text("---\ntype: claude-retro\n")
     assert run(base, "update") == 1  # an unreadable retro note is a partial failure
     f = _accept(tmp_path, state, "feedback_grep")
@@ -590,7 +629,9 @@ def test_backfill_traces_the_first_of_two_identical_items(env, tmp_path):
     a1.write_text(a1.read_text().replace(
         "- [ ] Run preflight alone RULE-A\n",
         "- [ ] Run preflight alone RULE-A\n- [ ] Run preflight alone RULE-A\n"))
-    _trace_items(vault, "2026-10-15-retro-c3.md", {"Preflight as its own call RULE-A": "memory `feedback_x`"})
+    trace = "memory `feedback_x`"
+    _trace_items(vault, "2026-10-08-retro-b2.md", {"Never chain preflight and commit RULE-A": trace})
+    _trace_items(vault, "2026-10-15-retro-c3.md", {"Preflight as its own call RULE-A": trace})
     assert run(base, "update") == 0
     f = _accept(tmp_path, state, "feedback_x")
     assert run(base, "backfill", "--apply", "--accept", str(f)) == 0
@@ -657,7 +698,7 @@ def test_unreadable_note_runs_clean_after_it_is_fixed_and_prunes(env):
 
 def test_refresh_tracking_memory_scan_error_is_unknown_not_gone(env, monkeypatch, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_there`"})
+    _add_traced_grep_member(vault, "memory `feedback_there`")
     assert run(base, "update") == 0
     import memory_sources
 
@@ -718,7 +759,12 @@ def test_lock_oserror_exits_1_without_traceback(env, tmp_path, capsys):
 
 def test_tracking_since_stays_put_when_backfill_traces_older_notes(env, tmp_path):
     vault, state, base = env
-    _trace_items(vault, "2026-10-15-retro-c3.md", {"Preflight as its own call RULE-A": "memory `feedback_x`"})
+    # Both original traces start on 10-15. Backfill adds the earlier trace.
+    note(vault, "2026-10-08-retro-b2.md", "2026-10-15", "p2",
+         ["Never chain preflight and commit RULE-A", "Grep every caller before edits RULE-B"])
+    trace = "memory `feedback_x`"
+    _trace_items(vault, "2026-10-08-retro-b2.md", {"Never chain preflight and commit RULE-A": trace})
+    _trace_items(vault, "2026-10-15-retro-c3.md", {"Preflight as its own call RULE-A": trace})
     assert run(base, "update") == 0
     lid, s = _lesson_with(state, 3)
     assert s["lessons"][lid]["tracking"]["since"] == "2026-10-15"
@@ -733,7 +779,7 @@ def test_tracking_since_stays_put_when_backfill_traces_older_notes(env, tmp_path
 
 def test_backfill_skips_accept_for_a_lesson_whose_tracking_is_gone(env, tmp_path, monkeypatch, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_gone`"})
+    _add_traced_grep_member(vault, "memory `feedback_gone`")
     assert run(base, "update") == 0
     import memory_sources
     monkeypatch.setattr(memory_sources, "memory_sources", lambda host, *a, **k: [])
@@ -823,7 +869,7 @@ def test_merged_lesson_keeps_the_snooze_of_a_retired_id(grouped):
 
 def test_memory_scan_error_keeps_a_known_gone_memory_ref_gone(env, tmp_path, monkeypatch, capsys):
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_gone`"})
+    _add_traced_grep_member(vault, "memory `feedback_gone`")
     assert run(base, "update") == 0
     import memory_sources
     monkeypatch.setattr(memory_sources, "memory_sources", lambda host, *a, **k: [])
@@ -846,8 +892,11 @@ def test_memory_scan_error_keeps_a_known_gone_memory_ref_gone(env, tmp_path, mon
 
 def test_split_child_with_a_new_id_keeps_the_since_of_the_lesson_it_came_from(grouped, tmp_path):
     vault, state, base = grouped
-    _notes_with_tags(vault, {1: "G1", 2: "G1", 3: "G1 G2", 4: "G2", 5: "G2"})
-    _trace_items(vault, "2026-10-05-retro-n5.md", {"Do the thing number 5 G2": "memory `feedback_x`"})
+    _notes_with_tags(vault, {1: "G1", 2: "G1", 3: "G1 G2", 5: "G2"})
+    note(vault, "2026-10-04-retro-n4.md", "2026-10-05", "p4", ["Do the thing number 4 G2"])
+    trace = "memory `feedback_x`"
+    _trace_items(vault, "2026-10-04-retro-n4.md", {"Do the thing number 4 G2": trace})
+    _trace_items(vault, "2026-10-05-retro-n5.md", {"Do the thing number 5 G2": trace})
     assert run(base, "update") == 0
     (old_id,) = state_of(state)["lessons"]
     assert state_of(state)["lessons"][old_id]["tracking"]["since"] == "2026-10-05"
@@ -866,13 +915,13 @@ def test_split_child_with_a_new_id_keeps_the_since_of_the_lesson_it_came_from(gr
 def test_report_table_shows_items_dates_and_tracking(env, capsys):
     # #471 C.2: the read-only table names item count, sessions, projects, first/last seen and tracking.
     vault, state, base = env
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_grep`"})
+    _add_traced_grep_member(vault, "memory `feedback_grep`")
     assert run(base, "update") == 0
     capsys.readouterr()
     assert run(base, "report") == 0
     out = capsys.readouterr().out
     assert re.search(r"^- 3 items · \d+/3 sessions · 2 projects · 2026-10-01 to 2026-10-15 · no tracking · ", out, re.M), out
-    assert re.search(r"^- 2 items · \d+/2 sessions · 2 projects · 2026-10-01 to 2026-10-08 · feedback_grep · ", out, re.M), out
+    assert re.search(r"^- 3 items · \d+/3 sessions · 3 projects · 2026-10-01 to 2026-10-22 · feedback_grep · ", out, re.M), out
 
 
 # --- file an issue per accepted untracked lesson (#471 Task 9) --------------------
@@ -1111,7 +1160,7 @@ def test_repo_from_config_is_validated(filing, tmp_path, monkeypatch, capsys):
 def test_file_issue_for_a_tracked_lesson_is_skipped(env, tmp_path, monkeypatch, capsys):
     vault, state, base = env
     monkeypatch.setattr(retro_rollup, "_run_gh", FakeGh())
-    _trace_items(vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_grep`"})
+    _add_traced_grep_member(vault, "memory `feedback_grep`")
     assert run(base, "update") == 0
     lid = next(k for k, l in state_of(state)["lessons"].items() if l["tracking"])
     f = _file_accept(tmp_path, [{"lesson_id": lid, "file_issue": True, "repo": "o/r"}])
@@ -2009,8 +2058,9 @@ def test_lessons_with_a_pending_filing_are_not_matched(menv):
 
 def test_lessons_with_member_trace_are_not_matched(menv):
     menv.memory("feedback_preflight", PREFLIGHT_DOC)
-    _trace_items(menv.vault, "2026-10-01-retro-a1.md",
-                 {"Run preflight alone RULE-A": "[o/r#5](https://github.com/o/r/issues/5)"})
+    trace = "[o/r#5](https://github.com/o/r/issues/5)"
+    _trace_items(menv.vault, "2026-10-01-retro-a1.md", {"Run preflight alone RULE-A": trace})
+    _trace_items(menv.vault, "2026-10-08-retro-b2.md", {"Never chain preflight and commit RULE-A": trace})
     assert run(menv.base, "update") == 0 and run(menv.base, "match") == 0
     _, a = lesson_of(menv.state, "Follow rule A")
     assert "match" not in a and a["tracking"]["source"] == "trace"
@@ -2222,6 +2272,9 @@ def test_refresh_tracking_refreshes_a_matched_issue_and_a_matched_rule_path(menv
 
 def test_report_and_note_show_tracking_source(menv, capsys):
     menv.memory("feedback_preflight", PREFLIGHT_DOC)
+    d4 = "2026-10-22-retro-d4.md"
+    item = "Grep each caller first RULE-B"
+    note(menv.vault, d4, "2026-10-22", "p3", [item])
     assert run(menv.base, "update") == 0 and run(menv.base, "match") == 0
     rep = report_json(menv, capsys)
     assert rep["Follow rule A"]["tracking_source"] == "match"
@@ -2233,7 +2286,9 @@ def test_report_and_note_show_tracking_source(menv, capsys):
     edit_state(menv.state, lambda s: s["filed"].update({lid_b: "o/r#9"}))
     assert run(menv.base, "rebuild") == 0
     assert report_json(menv, capsys)["Follow rule B"]["tracking_source"] == "filed"
-    _trace_items(menv.vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": "memory `feedback_x`"})
+    trace = "memory `feedback_x`"
+    _trace_items(menv.vault, "2026-10-01-retro-a1.md", {"Grep callers first RULE-B": trace})
+    _trace_items(menv.vault, d4, {item: trace})
     assert run(menv.base, "rebuild") == 0
     assert report_json(menv, capsys)["Follow rule B"]["tracking_source"] == "trace"
 
@@ -2245,8 +2300,9 @@ def test_member_trace_and_filed_issue_beat_a_match(menv):
     lid_a, a = lesson_of(menv.state, "Follow rule A")
     lid_b, b = lesson_of(menv.state, "Follow rule B")
     assert a["tracking"]["source"] == b["tracking"]["source"] == "match"
-    _trace_items(menv.vault, "2026-10-01-retro-a1.md",
-                 {"Run preflight alone RULE-A": "[o/r#5](https://github.com/o/r/issues/5)"})
+    trace = "[o/r#5](https://github.com/o/r/issues/5)"
+    _trace_items(menv.vault, "2026-10-01-retro-a1.md", {"Run preflight alone RULE-A": trace})
+    _trace_items(menv.vault, "2026-10-08-retro-b2.md", {"Never chain preflight and commit RULE-A": trace})
     edit_state(menv.state, lambda s: s["filed"].update({lid_b: "o/r#9"}))
     assert run(menv.base, "rebuild") == 0
     _, a2 = lesson_of(menv.state, "Follow rule A")

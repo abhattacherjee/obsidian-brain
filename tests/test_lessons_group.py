@@ -93,20 +93,41 @@ def test_assign_ids_never_duplicates_a_split_child_id():
     assert len(set(ids)) == 2 and _id("x") not in ids
 
 
-def test_tracking_most_frequent_then_issue_path_memory_tiebreak():
+def test_tracking_four_single_traces_is_none():
+    items = {key: _item(key, trace={"kind": "memory", "stem": key}) for key in "abcd"}
+    assert lesson_tracking(list(items), items) is None
+
+
+def test_tracking_one_trace_on_one_member_is_none():
+    items = {
+        "a": _item("a", trace={"kind": "memory", "stem": "rule"}),
+        "b": _item("b"),
+        "c": _item("c"),
+    }
+    assert lesson_tracking(list(items), items) is None
+    assert lesson_tracking(["a"], items) is None
+
+
+def test_tracking_tie_for_top_is_none():
+    issue = {"kind": "issue", "ref": "o/r#2"}
+    memory = {"kind": "memory", "stem": "rule"}
+    items = {
+        "i1": _item("i1", date="2026-10-02", trace=issue),
+        "i2": _item("i2", date="2026-10-03", trace=issue),
+        "m1": _item("m1", date="2026-09-01", trace=memory),
+        "m2": _item("m2", date="2026-10-01", trace=memory),
+    }
+    assert lesson_tracking(list(items), items) is None
+
+
+def test_tracking_majority_trace_wins():
     items = {
         "i": _item("i", date="2026-10-03", trace={"kind": "issue", "ref": "o/r#2"}),
         "p": _item("p", date="2026-10-01", trace={"kind": "path", "path": "rules.md"}),
-        "m": _item("m", date="2026-09-01", trace={"kind": "memory", "stem": "rule"}),
+        "m1": _item("m1", date="2026-10-02", trace={"kind": "memory", "stem": "rule"}),
+        "m2": _item("m2", date="2026-09-01", trace={"kind": "memory", "stem": "rule"}),
     }
-    assert lesson_tracking(list(items), items) == {"kind": "issue", "ref": "o/r#2", "since": "2026-10-03"}
-    assert lesson_tracking(["p", "m"], items)["kind"] == "path"
-    items["m2"] = _item("m2", date="2026-10-01", trace={"kind": "memory", "stem": "rule"})
     assert lesson_tracking(list(items), items) == {"kind": "memory", "ref": "rule", "since": "2026-09-01"}
-    items["j"] = _item("j", date="2026-10-02", trace={"kind": "issue", "ref": "o/r#3"})
-    assert lesson_tracking(["i", "j"], items)["ref"] == "o/r#3"
-    items["i"]["date"] = "2026-10-02"
-    assert lesson_tracking(["j", "i"], items)["ref"] == "o/r#2"
 
 
 def test_tracking_since_is_sticky_for_the_same_kind_and_ref():
