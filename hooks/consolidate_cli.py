@@ -198,6 +198,10 @@ def run_stats() -> None:
             if plan.ok:
                 print(f"  -> consider: /consolidate split {theme_id} "
                       f"(kept={plan.kept} orphaned={plan.orphaned} threshold={plan.threshold:.2f})")
+            elif plan.reason == "would_orphan":
+                print("  -> no split: a split would leave more than half the members "
+                      f"without a theme (reason=would_orphan kept={plan.kept} "
+                      f"orphaned={plan.orphaned})")
             else:
                 print(f"  -> no split: one dense topic (reason={plan.reason})")
     except (sqlite3.Error, RuntimeError, ValueError, TypeError) as exc:

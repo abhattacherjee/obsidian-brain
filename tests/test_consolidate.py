@@ -420,11 +420,15 @@ def test_stats_flags_oversized_theme(db, monkeypatch, capsys):
     assert _theme_rows(db) == before
 
 
-@pytest.mark.parametrize("reason, items", [
-    ("no_subclusters", [(f"{i}.md", {"x": 1.0}) for i in range(6)]),
-    ("would_orphan", _two_groups() + _outliers(7)),
+@pytest.mark.parametrize("reason, items, expected_line", [
+    ("no_subclusters", [(f"{i}.md", {"x": 1.0}) for i in range(6)],
+     "  -> no split: one dense topic (reason=no_subclusters)"),
+    ("would_orphan", _two_groups() + _outliers(7),
+     "  -> no split: a split would leave more than half the members without a theme"
+     " (reason=would_orphan kept=6 orphaned=7)"),
 ])
-def test_stats_does_not_suggest_unsplittable_theme(db, monkeypatch, capsys, reason, items):
+def test_stats_does_not_suggest_unsplittable_theme(db, monkeypatch, capsys, reason, items,
+                                                   expected_line):
     monkeypatch.setattr(consolidate_cli, "load_config",
                         lambda: {"consolidate_max_theme_size": 5})
     _seed_theme(db, items)
@@ -435,7 +439,9 @@ def test_stats_does_not_suggest_unsplittable_theme(db, monkeypatch, capsys, reas
 
     out = capsys.readouterr().out
     assert f"WARN theme id=1 has {len(items)} members (>5 soft cap)" in out.splitlines()
-    assert f"  -> no split: one dense topic (reason={reason})" in out.splitlines()
+    assert expected_line in out.splitlines()
+    if reason == "would_orphan":
+        assert "one dense topic" not in out
     assert "/consolidate split" not in out
     generate_names.assert_not_called()
     assert _theme_rows(db) == before
