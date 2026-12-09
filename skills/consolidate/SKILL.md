@@ -93,7 +93,7 @@ from consolidate_cli import run_stats; run_stats()
 '
 ```
 
-Present `THEMES=`, `MEMBERS=`, `UNASSIGNED=` (notes `/consolidate` can place), `PROVISIONAL_UNASSIGNED=` (provisional notes it skips until they are promoted), the `LARGEST` rows, and any `NUDGE`.
+Present `THEMES=`, `MEMBERS=`, `UNASSIGNED=` (notes `/consolidate` can place), `PROVISIONAL_UNASSIGNED=` (provisional notes it skips until they are promoted), the `LARGEST` rows, and any `NUDGE`. Include any size warnings with the split suggestion or refusal reason printed below them.
 
 ### Step 4 — Split
 
@@ -122,7 +122,7 @@ from consolidate_cli import run_split; run_split(int(sys.argv[1]))
 ' "$THEME_ID"
 ```
 
-Report `SPLIT` or `NO_SPLIT`.
+Report the `SPLIT` or `NO_SPLIT` line, including the kept and orphaned counts when shown. A `NO_SPLIT` line gives a reason, either `no_subclusters` or `would_orphan` when the split would leave more than half the members without a theme.
 
 ### Step 5 — Merge
 
