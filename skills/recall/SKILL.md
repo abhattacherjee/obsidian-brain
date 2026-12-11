@@ -337,7 +337,7 @@ If the command fails (non-zero exit code), print the error and stop — do not f
 
 > **Here's what I found from your Obsidian vault for `$PROJECT`:**
 
-Then output the `CONTEXT_BRIEF` section. For the session history table, paraphrase each session's Title column into a concise one-line summary (under ~80 characters) that captures the key accomplishment. Keep all other columns (date, duration, branch) verbatim.
+Then output the `CONTEXT_BRIEF` section. For the session history table, paraphrase each session's Title column into a concise one-line summary (under ~80 characters) that captures the key accomplishment. Keep all other columns (date, duration, branch) verbatim. A Date cell like `2026-09-07 (spans 2026-09-07 to 2026-09-10)` marks a multi-day session whose summary covers the whole span (#358): keep the span text, and do not describe that row's work as done only on its start date.
 
 Snapshots appear in the brief as nested indented rows beneath their parent session (rows starting with `↳ HH:MM:SS`). Render them verbatim — do not paraphrase snapshot titles (they're already one-line summaries). Display the `snapshot:` lines from LOAD_MANIFEST as bullet points under the most-recent session in the "Loaded into this conversation" output.
 

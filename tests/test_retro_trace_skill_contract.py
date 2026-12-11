@@ -276,7 +276,7 @@ def test_every_hooks_block_starts_with_the_repo_root_cd():
     for block in needing:
         assert block.lstrip("\n").lstrip().splitlines()[0] == "cd '<REPO_ROOT>'", block[:120]
     # Positive control: the blocks that exist today. A new one must be added here.
-    assert len(needing) == 8
+    assert len(needing) == 9
     # Blocks that need no cd, by content: the git probe and the `ls -l` check.
     exempt = [b for b in _bash_blocks(RETRO) if not _needs_repo_cd(b)]
     assert any(b.strip() == "git rev-parse --show-toplevel" for b in exempt)

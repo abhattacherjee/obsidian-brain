@@ -58,7 +58,8 @@ def read_slice(path: Path, start: int, max_bytes: int = 400_000) -> tuple[list[d
 
 
 def _clip(text: str) -> str:
-    text = text.strip()
+    # Scrub before the cut so a secret split by the cut cannot escape (#481).
+    text = obsidian_utils.scrub_secrets(text.strip())
     if len(text) > _MAX_TEXT_PER_TURN:
         return text[:_MAX_TEXT_PER_TURN] + " […]"
     return text
@@ -75,7 +76,7 @@ def _render_row(row: dict) -> list[str]:
     for text in obsidian_utils.extract_assistant_messages([row]):
         out.append("ASSISTANT: " + _clip(text))
     for tool in obsidian_utils.extract_tool_uses([row]):
-        detail = tool.get("detail") or ""
+        detail = obsidian_utils.scrub_secrets(tool.get("detail") or "")
         out.append(f"TOOL {tool.get('name', '?')}: {detail}".rstrip(": ")[:300])
     for err in obsidian_utils._extract_errors([row]):
         out.append("ERROR: " + _clip(err))

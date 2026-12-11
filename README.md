@@ -96,7 +96,7 @@ Run `/obsidian-setup` after installation. It will:
 | `/standup deep` | Evidence-based open-item consolidation — dedup, classify (COMPLETED/REDUNDANT/STALE/ACTIVE) using git log, GitHub releases, changelogs, and FTS5 search |
 | `/emerge` | Cross-project pattern discovery — scans vault notes within a time window and surfaces technical patterns, process patterns, knowledge gaps, and unnamed habits |
 | `/link` | Cross-reference related notes with bidirectional wikilinks |
-| `/retro` | Session retrospective — what worked, what didn't, process improvements |
+| `/retro` | Session retrospective — what worked, what didn't, process improvements. `/retro --ship` (from `/ship-issue`) saves and files without asking while the save prompt is almost always a plain "save" |
 | `/lessons` | Act on retro lessons that keep coming back: file an issue, raise an issue's milestone or priority, skip or snooze, and confirm rule and memory matches in one batch |
 | `/vault-ask` | Ask questions and get synthesized answers grounded in vault history |
 | `/check-items` | Cross-project sweep for completed open items — auto-checks off matches after user confirmation |
@@ -326,6 +326,10 @@ Machine-local config at `~/.claude/obsidian-brain-config.json`:
 ```
 
 The four `lessons_*`/`project_repos` keys belong to the retro lessons rollup. `lessons_recent_days` sets the ranking window and the dormant cut-off; `lessons_concurrency` caps parallel Haiku calls (1 to 16). `project_repos` (project → `owner/repo`, used by `match` and issue filing) is optional: without it the repo comes from the `origin` remote of `<workspace root>/<project>`. `lessons_enabled` set to `false` turns off the `/retro` background update, the `/standup` offer to run `/lessons`, and `/lessons` itself.
+
+`retro_autosave_metrics` (optional, not in the example above) is the absolute path of the metrics script `/retro --ship` reads to decide whether it may save without asking (#516). The default is `~/.claude/factory/metrics/scripts/factory-metrics.py`. Without that script, `/retro --ship` always asks.
+
+The factory digest keys are optional and not in the example above (#515). `factory_home` is the directory that holds `.claude/factory` (default `~`). `factory_metrics` is the absolute path of the script that prints `lanes --json` (default `~/.claude/factory/metrics/scripts/factory-metrics.py`). `factory_spend_cmd` is the command, as a list of strings, that prints spend with `--days 1 --json`; without it the spend line reads `unknown`. `factory_spend_baseline` is the spend baseline in US dollars a day; without it the spend line has no comparison. On a machine with no `~/.claude/factory`, `/standup` has no factory section. `scripts/install-factory-digest.sh` installs the twice-daily timer (07:10 and 18:10) that writes the digest note; run it from the main checkout, not a worktree.
 
 ### Environment Variables
 

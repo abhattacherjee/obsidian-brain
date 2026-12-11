@@ -3,6 +3,7 @@ from unittest.mock import patch
 import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "hooks")))
+import clustering
 import consolidate_cli
 import vault_index
 
@@ -32,6 +33,41 @@ def db(tmp_vault, monkeypatch):
 
 def _fake_names(clusters, model="haiku", timeout=120):
     return ([{"name": f"Theme {i}", "summary": "s"} for i in range(len(clusters))], None)
+
+
+def _seed_theme(db, items, theme_id=1):
+    _seed_notes(db, [(path, "proj", vec) for path, vec in items])
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
+        "VALUES (?,'Mixed','s','{}',?,'d','d','proj')",
+        (theme_id, len(items)),
+    )
+    conn.executemany(
+        "INSERT INTO theme_members VALUES (?,?,0.9,0.0,'d')",
+        [(theme_id, path) for path, _ in items],
+    )
+    conn.commit()
+    conn.close()
+
+
+def _two_groups(prefix=""):
+    return [(f"{prefix}{term}{i}.md", {term: 1.0}) for term in ("a", "b") for i in range(3)]
+
+
+def _outliers(count):
+    return [(f"outlier{i}.md", {f"unique{i}": 1.0}) for i in range(count)]
+
+
+def _theme_rows(db):
+    conn = sqlite3.connect(db)
+    try:
+        return (
+            conn.execute("SELECT * FROM themes ORDER BY id").fetchall(),
+            conn.execute("SELECT * FROM theme_members ORDER BY theme_id, note_path").fetchall(),
+        )
+    finally:
+        conn.close()
 
 
 def test_consolidate_seeds_clusters_of_three_plus(db):
@@ -150,22 +186,99 @@ def test_merge_combines_members_and_drops_second(db):
 
 def test_split_breaks_theme_into_subclusters(db):
     # one theme holding two clearly-separate groups -> split into two themes
-    conn = sqlite3.connect(db)
-    conn.execute("INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
-                 "VALUES (1,'Mixed','s','{}',6,'d','d','proj')")
-    grpA = [("a1.md",{"a":1.0}),("a2.md",{"a":1.0}),("a3.md",{"a":1.0})]
-    grpB = [("b1.md",{"b":1.0}),("b2.md",{"b":1.0}),("b3.md",{"b":1.0})]
-    for path, vec in grpA + grpB:
-        conn.execute("INSERT INTO notes (path,type,project,title,body,mtime,tfidf_vector) "
-                     "VALUES (?,'session','proj','t','b',1.0,?)",(path,json.dumps(vec)))
-        conn.execute("INSERT INTO theme_members VALUES (1,?,0.9,0.0,'d')",(path,))
-    conn.commit(); conn.close()
+    _seed_theme(db, _two_groups())
     with patch("consolidate_cli.generate_theme_names", _fake_names):
         consolidate_cli.run_split(1)
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT COUNT(*) FROM themes WHERE id=1").fetchone()[0] == 0  # old gone
     assert conn.execute("SELECT COUNT(*) FROM themes").fetchone()[0] == 2  # two sub-themes
     conn.close()
+
+
+def test_split_searches_for_threshold_that_keeps_both_groups(db, capsys):
+    # Within-group cosine is about 0.64–0.66. Only the two bridge notes
+    # connect across groups, at about 0.58.
+    items = []
+    for term in ("a", "b"):
+        items.append((f"{term}0.md", {term: 0.65, "bridge": 0.76}))
+        for i in (1, 2):
+            items.append((f"{term}{i}.md", {term: 0.775, "bridge": 0.2, f"{term}{i}": 0.6}))
+    assert len(clustering.cluster_vectors(items, 0.50, 3)) == 1
+    assert len(clustering.cluster_vectors(items, 0.55, 3)) == 1
+    assert len(clustering.cluster_vectors(items, 0.60, 3)) == 2
+    assert len(clustering.cluster_vectors(items, 0.70, 3)) < 2
+    _seed_theme(db, items)
+
+    with patch("consolidate_cli.generate_theme_names", _fake_names):
+        assert consolidate_cli.run_split(1) is True
+
+    assert capsys.readouterr().out.splitlines() == [
+        "SPLIT theme=1 into=2 kept=6 orphaned=0 threshold=0.60",
+    ]
+    themes, members = _theme_rows(db)
+    assert [row[4] for row in themes] == [3, 3]
+    assert sorted(row[1] for row in members) == sorted(path for path, _ in items)
+
+
+def test_split_refuses_to_orphan_most_members(db, capsys):
+    _seed_theme(db, _two_groups() + _outliers(14))
+    before = _theme_rows(db)
+
+    with patch("consolidate_cli.generate_theme_names", _fake_names):
+        assert consolidate_cli.run_split(1) is True
+
+    out = capsys.readouterr().out
+    assert re.search(r"^NO_SPLIT theme=1 subclusters=2 reason=would_orphan kept=6 orphaned=14 threshold=", out, re.M)
+    assert not re.search(r"^SPLIT ", out, re.M)
+    assert _theme_rows(db) == before
+
+
+@pytest.mark.parametrize("orphaned", [6, 7])
+def test_split_half_orphaned_boundary(db, capsys, orphaned):
+    _seed_theme(db, _two_groups() + _outliers(orphaned))
+    before = _theme_rows(db)
+
+    with patch("consolidate_cli.generate_theme_names", _fake_names):
+        assert consolidate_cli.run_split(1) is True
+
+    lines = capsys.readouterr().out.splitlines()
+    if orphaned == 6:
+        assert lines == ["SPLIT theme=1 into=2 kept=6 orphaned=6 threshold=0.50"]
+        themes, members = _theme_rows(db)
+        assert len(themes) == 2
+        assert sorted(row[1] for row in members) == sorted(path for path, _ in _two_groups())
+    else:
+        assert lines == ["NO_SPLIT theme=1 subclusters=2 reason=would_orphan kept=6 orphaned=7 threshold=0.50"]
+        assert _theme_rows(db) == before
+
+
+def test_split_counts_members_without_vectors_or_notes_as_orphaned(db, capsys):
+    _seed_theme(db, _two_groups() + [("empty.md", {}), ("missing.md", {})])
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE notes SET tfidf_vector = '' WHERE path = 'empty.md'")
+    conn.execute("DELETE FROM notes WHERE path = 'missing.md'")
+    conn.commit()
+    conn.close()
+
+    with patch("consolidate_cli.generate_theme_names", _fake_names):
+        assert consolidate_cli.run_split(1) is True
+
+    assert capsys.readouterr().out.splitlines() == [
+        "SPLIT theme=1 into=2 kept=6 orphaned=2 threshold=0.50",
+    ]
+
+
+def test_split_uses_configured_threshold_above_search_cap(db, monkeypatch, capsys):
+    _seed_theme(db, _two_groups())
+    monkeypatch.setattr(consolidate_cli, "load_config",
+                        lambda: {"consolidate_cluster_threshold": 0.97})
+
+    with patch("consolidate_cli.generate_theme_names", _fake_names):
+        assert consolidate_cli.run_split(1) is True
+
+    assert capsys.readouterr().out.splitlines() == [
+        "SPLIT theme=1 into=2 kept=6 orphaned=0 threshold=0.97",
+    ]
 
 
 def test_split_falls_back_on_haiku_failure(db):
@@ -276,45 +389,62 @@ def test_consolidate_rolls_back_on_recompute_failure(db, monkeypatch):
 
 
 def test_split_noop_when_cohesive(db, capsys):
-    conn = sqlite3.connect(db)
-    conn.execute("INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
-                 "VALUES (1,'Tight','s','{}',3,'d','d','proj')")
-    for p in ["a.md","b.md","c.md"]:
-        conn.execute("INSERT INTO notes (path,type,project,title,body,mtime,tfidf_vector) "
-                     "VALUES (?,'session','proj','t','b',1.0,?)",(p,json.dumps({"x":1.0})))
-        conn.execute("INSERT INTO theme_members VALUES (1,?,0.9,0.0,'d')",(p,))
-    conn.commit(); conn.close()
+    _seed_theme(db, [(f"{i}.md", {"x": 1.0}) for i in range(6)])
+    before = _theme_rows(db)
+
     with patch("consolidate_cli.generate_theme_names", _fake_names):
-        consolidate_cli.run_split(1)
-    conn = sqlite3.connect(db)
-    assert conn.execute("SELECT COUNT(*) FROM themes WHERE id=1").fetchone()[0] == 1  # unchanged
-    conn.close()
-    assert "NO_SPLIT" in capsys.readouterr().out
+        assert consolidate_cli.run_split(1) is True
+
+    assert capsys.readouterr().out.splitlines() == ["NO_SPLIT theme=1 subclusters=0 reason=no_subclusters"]
+    assert _theme_rows(db) == before
 
 
 # ---------------------------------------------------------------------------
 # T1: run_stats WARN line fires when note_count STRICTLY exceeds cap
 # ---------------------------------------------------------------------------
 
-def test_stats_flags_oversized_theme(tmp_vault, monkeypatch, capsys):
-    """WARN + split suggestion printed when a theme has note_count > cap."""
-    p = str(tmp_vault / "c.db")
-    vault_index.ensure_index(str(tmp_vault), ["claude-sessions"], db_path=p)
-    monkeypatch.setenv("OBSIDIAN_BRAIN_DB", p)
-    monkeypatch.setattr(
-        consolidate_cli, "load_config",
-        lambda: {"vault_path": str(tmp_vault), "consolidate_max_theme_size": 5},
-    )
-    conn = sqlite3.connect(p)
-    conn.execute(
-        "INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
-        "VALUES (1,'BigTheme','s','{}',6,'d','d','proj')"
-    )
-    conn.commit(); conn.close()
-    consolidate_cli.run_stats()
+def test_stats_flags_oversized_theme(db, monkeypatch, capsys):
+    """An oversized theme gets a split suggestion with the planned counts."""
+    monkeypatch.setattr(consolidate_cli, "load_config",
+                        lambda: {"consolidate_max_theme_size": 5})
+    _seed_theme(db, _two_groups() + _outliers(1))
+    before = _theme_rows(db)
+
+    with patch("consolidate_cli.generate_theme_names") as generate_names:
+        consolidate_cli.run_stats()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert "WARN theme id=1 has 7 members (>5 soft cap)" in lines
+    assert "  -> consider: /consolidate split 1 (kept=6 orphaned=1 threshold=0.50)" in lines
+    generate_names.assert_not_called()
+    assert _theme_rows(db) == before
+
+
+@pytest.mark.parametrize("reason, items, expected_line", [
+    ("no_subclusters", [(f"{i}.md", {"x": 1.0}) for i in range(6)],
+     "  -> no split: one dense topic (reason=no_subclusters)"),
+    ("would_orphan", _two_groups() + _outliers(7),
+     "  -> no split: a split would leave more than half the members without a theme"
+     " (reason=would_orphan kept=6 orphaned=7)"),
+])
+def test_stats_does_not_suggest_unsplittable_theme(db, monkeypatch, capsys, reason, items,
+                                                   expected_line):
+    monkeypatch.setattr(consolidate_cli, "load_config",
+                        lambda: {"consolidate_max_theme_size": 5})
+    _seed_theme(db, items)
+    before = _theme_rows(db)
+
+    with patch("consolidate_cli.generate_theme_names") as generate_names:
+        consolidate_cli.run_stats()
+
     out = capsys.readouterr().out
-    assert "WARN theme id=1 has 6 members" in out
-    assert "/consolidate split 1" in out
+    assert f"WARN theme id=1 has {len(items)} members (>5 soft cap)" in out.splitlines()
+    assert expected_line in out.splitlines()
+    if reason == "would_orphan":
+        assert "one dense topic" not in out
+    assert "/consolidate split" not in out
+    generate_names.assert_not_called()
+    assert _theme_rows(db) == before
 
 
 # ---------------------------------------------------------------------------
@@ -345,25 +475,12 @@ def test_stats_silent_at_cap_boundary(tmp_vault, monkeypatch, capsys):
 # T2b: run_stats WARN loop iterates ALL oversized themes, not just the first
 # ---------------------------------------------------------------------------
 
-def test_stats_flags_multiple_oversized_themes(tmp_vault, monkeypatch, capsys):
+def test_stats_flags_multiple_oversized_themes(db, monkeypatch, capsys):
     """WARN is printed for every oversized theme, not just the first one found."""
-    p = str(tmp_vault / "c.db")
-    vault_index.ensure_index(str(tmp_vault), ["claude-sessions"], db_path=p)
-    monkeypatch.setenv("OBSIDIAN_BRAIN_DB", p)
-    monkeypatch.setattr(
-        consolidate_cli, "load_config",
-        lambda: {"vault_path": str(tmp_vault), "consolidate_max_theme_size": 5},
-    )
-    conn = sqlite3.connect(p)
-    conn.execute(
-        "INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
-        "VALUES (1,'BigA','s','{}',6,'d','d','proj')"
-    )
-    conn.execute(
-        "INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
-        "VALUES (2,'BigB','s','{}',7,'d','d','proj')"
-    )
-    conn.commit(); conn.close()
+    monkeypatch.setattr(consolidate_cli, "load_config",
+                        lambda: {"consolidate_max_theme_size": 5})
+    _seed_theme(db, _two_groups())
+    _seed_theme(db, _two_groups("other-") + _outliers(1), theme_id=2)
     consolidate_cli.run_stats()
     out = capsys.readouterr().out
     assert "WARN theme id=1 has 6 members" in out
@@ -477,32 +594,20 @@ def test_main_merge_real_exits_0(db, capsys):
 
 
 def test_main_split_real_exits_0(db, capsys):
-    conn = sqlite3.connect(db)
-    conn.execute("INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
-                 "VALUES (1,'Mixed','s','{}',6,'d','d','proj')")
-    for path, vec in [("a1.md", {"a": 1.0}), ("a2.md", {"a": 1.0}), ("a3.md", {"a": 1.0}),
-                      ("b1.md", {"b": 1.0}), ("b2.md", {"b": 1.0}), ("b3.md", {"b": 1.0})]:
-        conn.execute("INSERT INTO notes (path,type,project,title,body,mtime,tfidf_vector) "
-                     "VALUES (?,'session','proj','t','b',1.0,?)", (path, json.dumps(vec)))
-        conn.execute("INSERT INTO theme_members VALUES (1,?,0.9,0.0,'d')", (path,))
-    conn.commit(); conn.close()
+    _seed_theme(db, _two_groups())
     with patch("consolidate_cli.generate_theme_names", _fake_names):
         assert consolidate_cli.main(["split", "1"]) == 0
-    assert re.search(r"^SPLIT theme=\d+ into=\d+$", capsys.readouterr().out, re.M)  # not NO_SPLIT
+    assert re.search(r"^SPLIT theme=\d+ into=\d+ kept=\d+ orphaned=\d+ threshold=\d\.\d\d$",
+                     capsys.readouterr().out, re.M)
 
 
 def test_main_split_cohesive_real_exits_0(db, capsys):
-    conn = sqlite3.connect(db)
-    conn.execute("INSERT INTO themes (id,name,summary,centroid,note_count,created_date,updated_date,project) "
-                 "VALUES (1,'Tight','s','{}',3,'d','d','proj')")
-    for p in ["a.md", "b.md", "c.md"]:
-        conn.execute("INSERT INTO notes (path,type,project,title,body,mtime,tfidf_vector) "
-                     "VALUES (?,'session','proj','t','b',1.0,?)", (p, json.dumps({"x": 1.0})))
-        conn.execute("INSERT INTO theme_members VALUES (1,?,0.9,0.0,'d')", (p,))
-    conn.commit(); conn.close()
+    _seed_theme(db, [(f"{i}.md", {"x": 1.0}) for i in range(6)])
+    before = _theme_rows(db)
     with patch("consolidate_cli.generate_theme_names", _fake_names):
         assert consolidate_cli.main(["split", "1"]) == 0
     assert "NO_SPLIT" in capsys.readouterr().out
+    assert _theme_rows(db) == before
 
 
 def test_direct_run_valid_command_exits_0(tmp_vault, tmp_path):

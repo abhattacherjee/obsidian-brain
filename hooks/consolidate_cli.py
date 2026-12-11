@@ -13,12 +13,63 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime, timezone
+from typing import List, NamedTuple, Optional
 
 from obsidian_utils import load_config, generate_theme_names
 from vault_index import _connect, _default_db_path
 import clustering
 import themes
+
+
+class SplitPlan(NamedTuple):
+    ok: bool
+    reason: str
+    threshold: Optional[float]
+    subclusters: List[List[str]]
+    kept: int
+    orphaned: int
+
+
+def plan_split(
+    items: List[tuple[str, dict[str, float]]], total_members: int, threshold: float, min_size: int,
+) -> SplitPlan:
+    """Choose the lowest qualifying threshold that keeps the most members."""
+    if threshold > 0.95:
+        candidates = [threshold]
+    else:
+        # Round the step count so float error doesn't drop a final step at 0.95.
+        steps = int(round((0.95 - threshold) / 0.05, 12))
+        candidates = [round(threshold + 0.05 * k, 2) for k in range(steps + 1)]
+
+    best_threshold = None
+    best_clusters = []
+    kept = 0
+    for candidate in candidates:
+        clusters = clustering.cluster_vectors(items, threshold=candidate, min_cluster_size=min_size)
+        if len(clusters) < 2:
+            continue
+        count = sum(len(cluster) for cluster in clusters)
+        if count > kept:
+            best_threshold = candidate
+            best_clusters = clusters
+            kept = count
+
+    if best_threshold is None:
+        return SplitPlan(False, "no_subclusters", None, [], 0, total_members)
+
+    orphaned = total_members - kept
+    ok = orphaned * 2 <= total_members
+    return SplitPlan(ok, "split" if ok else "would_orphan", best_threshold, best_clusters, kept, orphaned)
+
+
+def _split_members(conn: sqlite3.Connection, theme_id: int):
+    items = themes._theme_member_vectors(conn, theme_id)
+    total_members = conn.execute(
+        "SELECT COUNT(*) FROM theme_members WHERE theme_id = ?", (theme_id,),
+    ).fetchone()[0]
+    return items, total_members
 
 
 def _now_iso() -> str:
@@ -131,15 +182,28 @@ def run_stats() -> None:
         nudge = int(config.get("consolidate_unassigned_threshold", 50))
         if st["unassigned"] > nudge:
             print(f"NUDGE unassigned={st['unassigned']} exceeds {nudge}; run /consolidate")
-        # Oversized themes are by definition among the largest, so the top-5 `largest`
-        # list covers them unless more than five themes simultaneously exceed the cap,
-        # in which case the rest surface on the next `stats` run after splitting. No
-        # extra DB query needed.
+        # Check the oversized themes among the five already listed.
         max_size = int(config.get("consolidate_max_theme_size", 120))
         for t in st["largest"]:
-            if t["note_count"] > max_size:
-                print(f"WARN theme id={t['id']} has {t['note_count']} members (>{max_size} soft cap)")
-                print(f"  -> consider: /consolidate split {t['id']}")
+            if t["note_count"] <= max_size:
+                continue
+            theme_id = t["id"]
+            print(f"WARN theme id={theme_id} has {t['note_count']} members (>{max_size} soft cap)")
+            threshold = float(config.get("consolidate_cluster_threshold", 0.5))
+            min_size = int(config.get("consolidate_min_cluster_size", 3))
+            with closing(_connect(db)) as conn:
+                conn.execute("BEGIN")
+                items, total_members = _split_members(conn, theme_id)
+            plan = plan_split(items, total_members, threshold, min_size)
+            if plan.ok:
+                print(f"  -> consider: /consolidate split {theme_id} "
+                      f"(kept={plan.kept} orphaned={plan.orphaned} threshold={plan.threshold:.2f})")
+            elif plan.reason == "would_orphan":
+                print("  -> no split: a split would leave more than half the members "
+                      f"without a theme (reason=would_orphan kept={plan.kept} "
+                      f"orphaned={plan.orphaned})")
+            else:
+                print(f"  -> no split: one dense topic (reason={plan.reason})")
     except (sqlite3.Error, RuntimeError, ValueError, TypeError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         sys.exit(1)
@@ -177,22 +241,25 @@ def run_split(theme_id: int) -> bool:
     db = _default_db_path()
     threshold = float(config.get("consolidate_cluster_threshold", 0.5))
     min_size = int(config.get("consolidate_min_cluster_size", 3))
-    split_threshold = min(0.95, threshold + 0.2)  # tighter cut to break a theme apart
 
     try:
-        conn = _connect(db)
-        row = conn.execute("SELECT project FROM themes WHERE id = ?", (theme_id,)).fetchone()
-        if row is None:
-            conn.close()
-            print(f"ERROR theme {theme_id} not found")
-            return False
-        project = row[0]
-        items = themes._theme_member_vectors(conn, theme_id)
-        conn.close()
+        with closing(_connect(db)) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT project FROM themes WHERE id = ?", (theme_id,)).fetchone()
+            if row is None:
+                print(f"ERROR theme {theme_id} not found")
+                return False
+            project = row[0]
+            items, total_members = _split_members(conn, theme_id)
 
-        subclusters = clustering.cluster_vectors(items, threshold=split_threshold, min_cluster_size=min_size)
-        if len(subclusters) < 2:
-            print(f"NO_SPLIT theme={theme_id} subclusters={len(subclusters)}")
+        plan = plan_split(items, total_members, threshold, min_size)
+        if plan.threshold is None:
+            print(f"NO_SPLIT theme={theme_id} subclusters=0 reason=no_subclusters")
+            return True
+        subclusters = plan.subclusters
+        if not plan.ok:
+            print(f"NO_SPLIT theme={theme_id} subclusters={len(subclusters)} reason={plan.reason} "
+                  f"kept={plan.kept} orphaned={plan.orphaned} threshold={plan.threshold:.2f}")
             return True
 
         vec_by_path = dict(items)
@@ -216,7 +283,8 @@ def run_split(theme_id: int) -> bool:
             conn.commit()
         finally:
             conn.close()
-        print(f"SPLIT theme={theme_id} into={len(subclusters)}")
+        print(f"SPLIT theme={theme_id} into={len(subclusters)} kept={plan.kept} "
+              f"orphaned={plan.orphaned} threshold={plan.threshold:.2f}")
         return True
 
     except (sqlite3.Error, RuntimeError, ValueError, TypeError) as exc:
@@ -227,7 +295,7 @@ def run_split(theme_id: int) -> bool:
 USAGE = "usage: consolidate_cli.py [--full] | stats | split <theme_id> | merge <a> <b>"
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     """Dispatch a direct run the same way the /consolidate skill does (#460).
 
     Before this, running the file directly did nothing and exited 0.

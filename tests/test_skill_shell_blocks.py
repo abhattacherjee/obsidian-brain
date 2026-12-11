@@ -107,9 +107,9 @@ _CALL_SITES = {
     "compress-514": "ff5167440d6540a7",
     "decide-262": "e6c3bc8558e8925f",
     "error-log-252": "73826d66a0ed0992",
-    "retro-412": "0d7838eddb509c3a",
+    "retro-454": "0d7838eddb509c3a",
     "standup-325": "6f7118d056ab2fb9",
-    "standup-582": "ff5167440d6540a7",
+    "standup-596": "ff5167440d6540a7",
     "vault-import-285": "e5970c453d34ab44",
     "vault-stats-238": "23f3b08de6fd2ebe",
 }

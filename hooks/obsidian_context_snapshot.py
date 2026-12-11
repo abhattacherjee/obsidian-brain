@@ -79,7 +79,7 @@ def _build_snapshot_body(
     )
     sections.append("Recent user messages:")
     for i, msg in enumerate(recent, 1):
-        snippet = scrub_secrets(msg[:300].replace("\n", " "))
+        snippet = scrub_secrets(msg)[:300].replace("\n", " ")
         sections.append(f"{i}. {snippet}")
     sections.append("")
 
@@ -118,11 +118,11 @@ def _build_snapshot_body(
     max_len = max(len(recent_users), len(recent_asst))
     for i in range(max_len):
         if i < len(recent_users):
-            clean = scrub_secrets(recent_users[i][:800].replace("\n", " "))
+            clean = scrub_secrets(recent_users[i])[:800].replace("\n", " ")
             sections.append(f"**User:** {clean}")
             sections.append("")
         if i < len(recent_asst):
-            clean = scrub_secrets(recent_asst[i][:800].replace("\n", " "))
+            clean = scrub_secrets(recent_asst[i])[:800].replace("\n", " ")
             sections.append(f"**Assistant:** {clean}")
             sections.append("")
 
@@ -138,6 +138,8 @@ def _build_snapshot_note(
     body: str,
     trigger: str,
     date_str: str | None = None,
+    *,
+    captured_at: str | None = None,
 ) -> str:
     """Construct full snapshot note with YAML frontmatter.
 
@@ -167,6 +169,7 @@ def _build_snapshot_note(
         "---",
         "type: claude-snapshot",
         f"date: {date_str}",
+        *([f"captured_at: {captured_at}"] if captured_at is not None else []),
         f"session_id: {session_id}",
         f"project: {project}",
         f"trigger: {trigger}",
@@ -289,7 +292,10 @@ def _run() -> None:
 
     body = _build_snapshot_body(user_msgs, metadata, trigger,
                                 assistant_msgs=assistant_msgs)
-    content = _build_snapshot_note(session_id, metadata, body, trigger, date_str=date_str)
+    content = _build_snapshot_note(
+        session_id, metadata, body, trigger, date_str=date_str,
+        captured_at=now.astimezone().isoformat(timespec="seconds"),
+    )
 
     # 6. Write to vault with -snapshot-<HHMMSS> suffix (seconds-resolution avoids
     # collisions between multiple /compact invocations in the same day).

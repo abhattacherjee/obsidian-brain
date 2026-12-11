@@ -1,6 +1,7 @@
 ---
 type: claude-snapshot
 date: {{date}}
+captured_at: {{captured_at}}
 session_id: {{session_id}}
 project: {{project}}
 trigger: {{trigger}}

@@ -85,14 +85,18 @@ def assign_ids(
 
 def lesson_tracking(members: list[str], items: dict[str, dict],
                     previous: dict | None = None) -> dict | None:
-    """Choose the most frequent member trace, then kind, earliest date and ref.
+    """Choose a uniquely most frequent trace shared by at least two members.
+
+    One member's trace, or a tie, is not evidence about the whole lesson, so
+    this returns None. ``regroup`` in retro_rollup.py then uses a filed issue,
+    else the lesson's stored match from the gated matcher (#473), else leaves
+    the lesson untracked.
 
     ``since`` is sticky: when ``previous`` tracks the same kind and ref and has a
     ``since``, keep it. Backfill copies a trace into older retros, which would
     otherwise move ``since`` earlier and invent recurrences.
     """
     fields = {"issue": "ref", "memory": "stem", "path": "path"}
-    kind_order = {"issue": 0, "path": 1, "memory": 2}
     traces = {}
     for member in members:
         item = items[member]
@@ -104,11 +108,13 @@ def lesson_tracking(members: list[str], items: dict[str, dict],
         traces.setdefault(key, []).append(item["date"])
     if not traces:
         return None
-    kind, ref = min(
-        traces,
-        key=lambda t: (-len(traces[t]), kind_order[t[0]], min(traces[t]), t[1]),
-    )
-    since = min(traces[(kind, ref)])
+    winner = max(traces, key=lambda key: len(traces[key]))
+    dates = traces[winner]
+    if len(dates) < 2 or any(key != winner and len(other_dates) == len(dates)
+                             for key, other_dates in traces.items()):
+        return None
+    kind, ref = winner
+    since = min(dates)
     if (previous and previous.get("since") and previous.get("kind") == kind
             and previous.get("ref") == ref):
         since = previous["since"]

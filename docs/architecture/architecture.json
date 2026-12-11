@@ -1,9 +1,9 @@
 {
   "name": "obsidian-brain",
   "displayName": "Obsidian Brain",
-  "version": "3.12.1",
+  "version": "3.13.0",
   "tagline": "A Claude Code plugin that turns an Obsidian vault into a persistent brain across sessions — auto-logging, curated knowledge capture, snapshot-on-compact, and fast cross-project recall, all via direct filesystem writes.",
-  "lastUpdated": "2026-11-28",
+  "lastUpdated": "2026-12-11",
   "repository": "https://github.com/abhattacherjee/obsidian-brain",
   "defaultBranch": "main",
   "techStack": {
@@ -128,7 +128,7 @@
           },
           {
             "label": "vault-doctor",
-            "sub": "13 pluggable checks",
+            "sub": "14 pluggable checks",
             "color": "#EC4899"
           },
           {
@@ -178,7 +178,7 @@
           "files": [
             "hooks/obsidian_context_snapshot.py"
           ],
-          "purpose": "PreCompact: uses the payload's transcript path before inherited Codex markers and skips Codex rollouts with SKIPPED_CODEX_HOST stderr telemetry. For Claude, saves a context snapshot before compression. Gates on snapshot_on_compact/snapshot_on_clear, scrubs secrets, and writes a snapshot note backlinked to its parent session. The body escapes [[ via escape_wikilinks; source_session_note names the parent by _first_seen_date(session_id), the date SessionEnd uses. Stderr-only telemetry (no hook-log line). Sets the capture flush flag so the next turn end runs a batch whatever the interval."
+          "purpose": "PreCompact: uses the payload's transcript path before inherited Codex markers and skips Codex rollouts with SKIPPED_CODEX_HOST stderr telemetry. For Claude, saves a context snapshot before compression. Gates on snapshot_on_compact/snapshot_on_clear, scrubs secrets, and writes a snapshot note backlinked to its parent session. The body escapes [[ via escape_wikilinks; source_session_note names the parent by _first_seen_date(session_id), the date SessionEnd uses. Records captured_at (ISO with UTC offset) from the same clock reading as date and the -snapshot-HHMMSS suffix, so the summariser can cut the transcript at capture time (#359). Stderr-only telemetry (no hook-log line). Sets the capture flush flag so the next turn end runs a batch whatever the interval."
         },
         {
           "id": "hook-session-reaper",
@@ -839,6 +839,15 @@
             "scripts/vault_doctor_checks/wiki_pages.py"
           ],
           "purpose": "Health of the LLM wiki's pages under <wiki_folder>/queries/ (#396). Default sweep (OPT_IN False); DEFAULT_WINDOW_DAYS 9999. Reads the config file at call time from Path.home(): a missing file means the defaults; a corrupt config, an invalid wiki_folder or a queries/ folder (or subfolder) that cannot be read raises (crashed check, exit 2); a wiki that is turned off, a folder that does not exist, or an empty wiki (no indexed pages, no index.md, no index-*.md typed claude-wiki-index) reports nothing. A vault path that is not the configured vault_path (--vault or OBSIDIAN_BRAIN_VAULT; compared after expanduser and resolve) is skipped with one stderr line, because the check syncs the shared index of the configured vault. Lists the pages first, so an unreadable folder raises before the sync can drop its rows, then syncs the vault index (ensure_index on indexed_folders(strict=True)). Lists memory files at most once per scan, on the first page that cites memory, and passes the listing to every wiki.stale call. Drops wiki.stale's newer: reasons before building rows (#440): they come from a loose top-5 OR search, and /vault-ask still uses them to refresh; a page whose only reasons are newer: gets no row. Per page: stale (changed: or unverifiable: reasons), broken-source (missing: reasons), reviewed-stale (replaces stale for reviewed pages) and page-unreadable (shown even under --project). No row for filed_by: auto or for pages no note links to (#440). These rows are report-only: extra.unresolved, confidence 0.0, so --min-confidence above 0.0 hides every row except index-drift. Once for the wiki: index-drift (confidence 1.0) when the index files differ from wiki.render_wiki_index; apply backs up index.md and index-*.md under <backup_root>/wiki-pages/<stamp>/ and calls rebuild_wiki_index under the note_writer lock (<wiki_folder>/..wiki.ob-lock), skipped if the lock is held; an error result keeps backup_path when the backup was taken."
+        },
+        {
+          "id": "check-backup-freshness",
+          "name": "backup-freshness",
+          "kind": "module",
+          "files": [
+            "scripts/vault_doctor_checks/backup_freshness.py"
+          ],
+          "purpose": "Report-only check (#356), default sweep: reads <backup home>/backup-status.json and reports backup-stale (lastSnapshotEpoch older than 36 h, missing, not an int, or more than 300 s in the future), drill-stale (lastRestoreDrill older than 10 days, not ok, or malformed), never-ran (the restic env file exists but no status file does) and status-unreadable. Silent when neither file exists. Every row is unresolved at confidence 0.0."
         }
       ]
     },
@@ -1028,7 +1037,7 @@
           "files": [
             "skills/retro/SKILL.md"
           ],
-          "purpose": "CAPTURE. Honest session retrospective pulling prior-session snapshots/insights as first-class evidence via gather_session_evidence. Step 3a detects a compact boundary in the active conversation (continuation preamble + cited transcript path) and recovers the prior session id to pass as also_session_ids (#184), validating each candidate against a strict id-shape regex before it reaches the vault scan. When gather_session_evidence returns prior claude-retro notes, Step 3a scopes the retrospective to the arc after the most recent one by bundle['prior_retro_key'] — a boundary marker, deliberately excluded from the per-snapshot coverage rule (#285). The Scope line names that key (#329). Step 7.6 starts retro_rollup.py update --note in the background (nohup, stdin closed) and prints one line; no prompt, no wait, skipped when lessons_enabled is false (#475)."
+          "purpose": "CAPTURE. Honest session retrospective pulling prior-session snapshots/insights as first-class evidence via gather_session_evidence. Step 3a detects a compact boundary in the active conversation (continuation preamble + cited transcript path) and recovers the prior session id to pass as also_session_ids (#184), validating each candidate against a strict id-shape regex before it reaches the vault scan. When gather_session_evidence returns prior claude-retro notes, Step 3a scopes the retrospective to the arc after the most recent one by bundle['prior_retro_key'] — a boundary marker, deliberately excluded from the per-snapshot coverage rule (#285). The Scope line names that key (#329). Step 7.6 starts retro_rollup.py update --note in the background (nohup, stdin closed) and prints one line; no prompt, no wait, skipped when lessons_enabled is false (#475). With --ship (from /ship-issue Phase 10, #516), Step 1b runs retro_autosave.py decide; on mode auto it saves with no preview or save prompt, files Process Improvements as proposed (items that add a hook, a CLAUDE.md/AGENTS.md or global rule, or a settings.json change still ask), traces every item so the Step 7 gate clears as usual, and Step 8 names the decision. A missing or failing helper reads as ask."
         },
         {
           "id": "sk-lessons",
@@ -1073,7 +1082,7 @@
           "files": [
             "skills/standup/SKILL.md"
           ],
-          "purpose": "RECALL. Daily/weekly cross-project standup; deep mode adds the AI item-classification + cascade-checkoff pipeline via deep_cli. A Recurring lessons section (top 5 from retro_rollup.py report --json) and, in weekly mode with lessons waiting, an offer to run /lessons (#475)."
+          "purpose": "RECALL. Daily/weekly cross-project standup; deep mode adds the AI item-classification + cascade-checkoff pipeline via deep_cli. A Recurring lessons section (top 5 from retro_rollup.py report --json) and, in weekly mode with lessons waiting, an offer to run /lessons (#475). Its lessons block also runs factory_digest.py render and pastes the ## Factory section verbatim when the machine has a software factory (#515)."
         },
         {
           "id": "sk-link",
@@ -1207,7 +1216,7 @@
           "files": [
             "hooks/lessons_group.py"
           ],
-          "purpose": "star_lessons (greedy disjoint stars over confirmed edges, spanning >= 2 notes), assign_ids (reuse an id at half overlap; record merged_into / split_from), lesson_tracking (most frequent member trace), classify (sessions, recent sessions, dormant, bucket raise/file/didnt_hold/rule_not_followed/quiet), rank_key."
+          "purpose": "star_lessons (greedy disjoint stars over confirmed edges, spanning >= 2 notes), assign_ids (reuse an id at half overlap; record merged_into / split_from), lesson_tracking (the member trace on 2+ members that no other trace ties, else none: a single member's trace or a tie is not lesson-level tracking, #562), classify (sessions, recent sessions, dormant, bucket raise/file/didnt_hold/rule_not_followed/quiet), rank_key."
         },
         {
           "id": "lessons-match",
@@ -1226,6 +1235,25 @@
             "hooks/lessons_notes.py"
           ],
           "purpose": "note_filename, render_note (type claude-lesson, tags claude/lesson + claude/project/*), read_snooze (snoozed_until carries over), write_if_changed (atomic, only when bytes differ), and the text/JSON report. Frontmatter and report carry tracking_source (trace, filed, match or none). set_snooze edits only the snoozed_until frontmatter line (clearing writes null, the shape render_note writes); report members carry date."
+        },
+        {
+          "id": "retro-autosave-cli",
+          "name": "retro_autosave.py",
+          "kind": "cli",
+          "files": [
+            "hooks/retro_autosave.py"
+          ],
+          "purpose": "CLI: decide [--metrics PATH] [--state PATH] [--now ISO] (#516). /retro --ship runs it in Step 1b. It runs factory-metrics.py retro-gates --since <UTC date 60 days back> --json (config key retro_autosave_metrics, default ~/.claude/factory/metrics/scripts/factory-metrics.py; a relative path is never run), reads the save gate's integer n and stamps (never the rounded rate) and prints one JSON line {mode, reason, n, stamps}. auto while stamps/n >= 95% over n >= 100 retros; ask below 90% or under 100 retros; between 90% and 95% it keeps the last answer from a latch file (retro-autosave-state.json in the secure workdir, 0o600, temp + rename). Every metrics error answers ask and leaves the latch untouched; data outcomes exit 0, a bad --now exits 2. One RetroAutosave line per decision goes to the hook log. The rule is claude-code-config#708."
+        },
+        {
+          "id": "factory-digest-cli",
+          "name": "factory_digest.py",
+          "kind": "cli",
+          "files": [
+            "hooks/factory_digest.py",
+            "scripts/install-factory-digest.sh"
+          ],
+          "purpose": "CLI: render [--since-date D --until-date D | --since ISO --until ISO] [--now ISO] [--home DIR] [--state PATH], and write [--now ISO] [--home DIR] [--state PATH] (#515). Reads ~/.claude/factory/index.json and runs.jsonl, runs factory-metrics.py lanes --json (config key factory_metrics; a relative path is never run) and the factory_spend_cmd argv with --days 1 --json, and prints a ## Factory section: merged in the window (by policy when policy_verdict ALLOW and policy_mode act, else by you), running, stalled, waiting on you (at-gate runs, escalations, parks, STOP), spend vs factory_spend_baseline, lane next-move verdicts changed since the last written digest, and a metrics stale line (sweep last_ok over 3 h, or lanes stale). An index over 360 s old prints index stale and no run numbers. render never writes state; write saves the note to the insights folder (write_vault_note), then factory-digest-state.json in the secure workdir (0o600, temp + rename); its ts cursor advances only when runs.jsonl was read, and a render exception saves no state. scripts/install-factory-digest.sh installs launchd agent com.obsidian-brain.factory-digest (07:10 and 18:10, absolute python, launchd PATH) and refuses a worktree path."
         }
       ]
     },
@@ -1359,6 +1387,15 @@
           "kind": "datastore",
           "files": [],
           "purpose": "~/.claude/backups/memory-moved-<YYYYMMDD-HHMMSS>-<project dir>/ (0700), one per /memory-consolidate apply run: run.json (state as a progress marker, plan, planned entries with their sha256, refused, written, moved, baseline, sizes), manifest.json (every file and symlink under full-copy/), full-copy/ (the whole memory store before the move) and moved/<slug>.md (each moved or retired original). The dir is built as <dir>.tmp-<random> and renamed when complete, so a dir that exists is complete; a leftover .tmp- dir is a stopped copy and is ignored. A run never reuses an existing dir; apply --resume <dir> re-runs the same steps. One lock per store, <backup root>/.memory-consolidate-<project dir>.lock, keeps two runs apart."
+        },
+        {
+          "id": "db-backup-status",
+          "name": "backup-status.json",
+          "kind": "datastore",
+          "files": [
+            "hooks/vault_backup.py"
+          ],
+          "purpose": "~/.claude/obsidian-brain/backup/backup-status.json (0600, temp file + rename, read-merge-write): lastSnapshotEpoch from the backup and lastRestoreDrill {epoch, ok, rows, md_count, snapshot_age_h} from a passing drill, or {epoch, ok: false, exit, reason} from a failed one. The same 0700 folder holds dump/ (vault-index.db and backup-meta.json, what restic backs up), backup.lock and the two jobs' error logs. Read by the backup-freshness vault-doctor check."
         }
       ]
     },
@@ -1421,6 +1458,30 @@
             "scripts/test-security.sh"
           ],
           "purpose": "Runs the security regression suite (path containment, secret scrub, temp-path safety) with OB_HOOKS_DIR=hooks."
+        },
+        {
+          "id": "ops-vault-backup",
+          "name": "vault_backup.py",
+          "kind": "ops",
+          "files": [
+            "hooks/vault_backup.py"
+          ],
+          "purpose": "Restic backup and restore drill (#356). backup: VACUUM INTO a checked copy of the index DB (integrity_check ok, pages > 0, four tables), write backup-meta.json (row counts of the copy, note count, sha256 of up to 5 notes older than a day), restic backup of the dump, the vault and the config with --host obsidian-brain, forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune, record lastSnapshotEpoch, then post the success (or partial, restic exit 3) notice with the repo size. drill: snapshot at most 48 h old, restic restore into a 0700 temp dir, then the restored DB, the non-derivable row counts (exact vs meta, > 0, >= 90% of live), the note count (>= 90% of live) and the sample hashes; records lastRestoreDrill. Credentials go only into restic's own environment; every restic call has a time limit (exit 124) and read-only calls use --no-lock. One flock shared by both jobs (exit 75). Never sends a fail notice: the ops/ wrappers do."
+        },
+        {
+          "id": "ops-backup-wrappers",
+          "name": "ops/ backup wrappers + launchd",
+          "kind": "ops",
+          "files": [
+            "ops/backup-obsidian-brain.sh",
+            "ops/restore-drill-obsidian-brain.sh",
+            "ops/backup-job-common.sh",
+            "ops/install-backup-launchd.sh",
+            "ops/launchd/ai.obsidian-brain.restic-backup.plist",
+            "ops/launchd/ai.obsidian-brain.restore-drill.plist",
+            "ops/README-backup.md"
+          ],
+          "purpose": "launchd entry points (#356): ai.obsidian-brain.restic-backup daily 05:45, ai.obsidian-brain.restore-drill Sunday 06:15. The wrappers run hooks/vault_backup.py, forward SIGTERM to it, and post --outcome fail --no-repo-stats through restic-notify.py from a trap on EXIT for any non-zero exit (127 included). install-backup-launchd.sh renders __REPO__/__HOME__, refuses a worktree checkout, and boots each job out and back in; it is the boot-doctor restart_command."
         }
       ]
     }
@@ -1641,7 +1702,7 @@
     {
       "id": "recall-deferred-summarize",
       "name": "/recall deferred summarization",
-      "description": "On demand, upgrade raw notes to AI summaries — the deferred half of the write-first pattern. upgrade_note_with_summary now uses 2 DB connections (down from 4): one for upsert+importance, one inside assign_to_theme which also computes and writes surprise in-transaction.",
+      "description": "On demand, upgrade raw notes to AI summaries — the deferred half of the write-first pattern. upgrade_note_with_summary now uses 2 DB connections (down from 4): one for upsert+importance, one inside assign_to_theme which also computes and writes surprise in-transaction. A snapshot is summarised only from transcript records at or before its capture time (captured_at, else the file name's local date and HHMMSS), cut before the 5 MB head+tail budget; with no capture time it uses its own raw messages (#359). Every upgraded note gets generated_at; a session note whose transcript covers more than one local date gets date_span and a closing line in ## Summary, and /recall's history table shows the span (#358). The summary generators catch only expected subprocess, open-item and parse errors; upgrade_batch isolates each note and each batched group, so a programming error surfaces as a per-note Failed: <Type> (#52).",
       "steps": [
         {
           "from": "sk-recall",
@@ -2804,6 +2865,102 @@
           "label": "expected note among hits (log_access=False)"
         }
       ]
+    },
+    {
+      "id": "restic-backup-drill",
+      "name": "Off-machine backup and weekly restore drill",
+      "description": "launchd runs the backup daily and the drill weekly (#356). Success notices come from Python; fail notices from the shell wrapper's EXIT trap. vault-doctor reads the status file to show a job that stopped.",
+      "steps": [
+        {
+          "from": "ops-backup-wrappers",
+          "to": "ops-vault-backup",
+          "label": "run backup | drill (SIGTERM forwarded)"
+        },
+        {
+          "from": "ops-vault-backup",
+          "to": "db-index",
+          "label": "VACUUM INTO a checked copy"
+        },
+        {
+          "from": "ops-vault-backup",
+          "to": "db-vault",
+          "label": "restic backup of notes + dump + config"
+        },
+        {
+          "from": "ops-vault-backup",
+          "to": "db-backup-status",
+          "label": "lastSnapshotEpoch / lastRestoreDrill"
+        },
+        {
+          "from": "check-backup-freshness",
+          "to": "db-backup-status",
+          "label": "stale after 36 h / 10 days"
+        }
+      ]
+    },
+    {
+      "id": "retro-autosave-decision",
+      "name": "/retro --ship save-mode decision",
+      "description": "Under --ship, /retro asks retro_autosave.py whether the save and filing questions may be skipped, from the save-gate rubber-stamp rate (#516, claude-code-config#708). Fail-closed: any error is ask.",
+      "steps": [
+        {
+          "from": "sk-retro",
+          "to": "retro-autosave-cli",
+          "label": "Step 1b: decide (only with --ship)"
+        },
+        {
+          "from": "retro-autosave-cli",
+          "to": "load-config",
+          "label": "retro_autosave_metrics override"
+        },
+        {
+          "from": "retro-autosave-cli",
+          "to": "db-secure-workdir",
+          "label": "latch read; write on rate-high, rate-low or too-few"
+        },
+        {
+          "from": "retro-autosave-cli",
+          "to": "db-hook-log",
+          "label": "one RetroAutosave line per decision"
+        },
+        {
+          "from": "sk-retro",
+          "to": "retro-gate-sentinel",
+          "label": "the gate arms and clears as in ask mode"
+        }
+      ]
+    },
+    {
+      "id": "factory-digest",
+      "name": "/standup factory section and the digest timer",
+      "description": "/standup Step 9 and the twice-daily launchd timer run factory_digest.py, which reads the software factory's files and two read-only commands and prints the factory section (#515). Stale or missing data prints stale or unknown, never old numbers.",
+      "steps": [
+        {
+          "from": "sk-standup",
+          "to": "factory-digest-cli",
+          "label": "render --since-date/--until-date (read-only)"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "load-config",
+          "label": "factory_home, factory_metrics, factory_spend_cmd, factory_spend_baseline"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "db-secure-workdir",
+          "label": "factory-digest-state.json: verdicts read; written only by write"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "write-vault-note",
+          "label": "write: YYYY-MM-DD-factory-digest-HHMM.md"
+        },
+        {
+          "from": "factory-digest-cli",
+          "to": "db-hook-log",
+          "label": "one FactoryDigest line per render or write"
+        }
+      ]
     }
   ],
   "types": [
@@ -3023,6 +3180,56 @@
       "name": "OBSIDIAN_BRAIN_CAPTURE_DISABLED",
       "default": "(unset)",
       "purpose": "Set to 1 to stop launch() and sweep() from starting capture workers. The test suite sets it for every test so no hook spawns a real claude -p."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_HOME",
+      "default": "~/.claude/obsidian-brain/backup",
+      "purpose": "Folder for the backup's dump, status file, lock and logs (#356)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_ENV",
+      "default": "~/.config/restic/obsidian-brain.env",
+      "purpose": "Restic env file (owner-only; RESTIC_REPOSITORY, RESTIC_PASSWORD, B2_ACCOUNT_ID, B2_ACCOUNT_KEY). Also read by the backup-freshness check."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_RESTIC_NOTIFY",
+      "default": "~/.config/restic/restic-notify.py",
+      "purpose": "Discord notifier used by the backup jobs."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_RESTIC_NOTIFY_LOG",
+      "default": "~/.config/restic/notify.err.log",
+      "purpose": "The notifier's own log, read to spot a lost post."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_CONFIG",
+      "default": "~/.claude/obsidian-brain-config.json",
+      "purpose": "Config file the backup reads vault_path from and backs up."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_RESTIC_LIMIT_S",
+      "default": "3600",
+      "purpose": "Time limit per restic call (exit 124)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_MAX_AGE_HOURS",
+      "default": "48",
+      "purpose": "Oldest snapshot the restore drill accepts (exit 7)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_LOCK_WAIT_S",
+      "default": "3600",
+      "purpose": "How long a job waits for the other to release backup.lock (exit 75)."
+    },
+    {
+      "name": "OBSIDIAN_BRAIN_BACKUP_PYTHON",
+      "default": "python3",
+      "purpose": "Interpreter the ops/ wrappers run vault_backup.py with."
+    },
+    {
+      "name": "RESTIC_RUN_SOURCE",
+      "default": "scheduled",
+      "purpose": "manual marks a hand run in the Discord notice."
     }
   ],
   "design": {

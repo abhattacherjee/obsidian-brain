@@ -183,9 +183,128 @@ class TestSecretScrubbing:
         text = "the sk-learn task and a risk-averse plan"
         assert scrub_secrets(text) == text
 
+    # #481: credentials in URL userinfo (scheme://user:pass@host).
+    @pytest.mark.parametrize("url,expected", [
+        ("https://alice:" + "hunter2pass@db.example.com/x",
+         "https://[REDACTED]@db.example.com/x"),
+        ("postgres://u:" + "p4ssw0rdX@host:5432/db",
+         "postgres://[REDACTED]@host:5432/db"),
+        # empty user, as redis URLs write it
+        ("redis://:" + "s3cretpw@cache:6379/0", "redis://[REDACTED]@cache:6379/0"),
+        # uppercase scheme
+        ("HTTPS://bob:" + "pw12345@Example.com", "HTTPS://[REDACTED]@Example.com"),
+        # raw '@' inside the password must not leak its tail
+        ("mysql://root:" + "p@ss@w0rd@db:3306/app", "mysql://[REDACTED]@db:3306/app"),
+        # raw '@' in the user name: the last '@' ends the userinfo
+        ("https://alice@example.com:" + "demo@db.example.com",
+         "https://[REDACTED]@db.example.com"),
+        # quoted URL still redacts; the closing quote ends the match
+        ('psql "postgres://u:' + 'pw12345@h/db"', 'psql "postgres://[REDACTED]@h/db"'),
+        # '+' in the scheme
+        ("postgresql+psycopg2://u:" + "pw12345@h/db", "postgresql+psycopg2://[REDACTED]@h/db"),
+        # scheme glued to a digit still redacts
+        ("see 1https://u:" + "pw12345@h/x", "see 1https://[REDACTED]@h/x"),
+        # a long scheme is still one scheme
+        ("a" + "1" * 32 + "://u:" + "pw12345@host/x", "a" + "1" * 32 + "://[REDACTED]@host/x"),
+        # raw apostrophe is legal in userinfo
+        ("https://u:" + "pa'ss@host/x", "https://[REDACTED]@host/x"),
+        # two URLs in one whitespace-free token
+        ("https://u:" + "pw12345@h1/x,https://v:" + "pw67890@h2/y",
+         "https://[REDACTED]@h1/x,https://[REDACTED]@h2/y"),
+        # two URLs on one line
+        ("a https://u:" + "pw12345@h1/x and https://v:" + "pw67890@h2/y",
+         "a https://[REDACTED]@h1/x and https://[REDACTED]@h2/y"),
+    ])
+    def test_scrub_url_userinfo(self, url, expected):
+        from obsidian_utils import scrub_secrets
+        result = scrub_secrets(f"connect to {url} now")
+        assert result == f"connect to {expected} now"
+
+    @pytest.mark.parametrize("text", ["a" * 200_000, "x://u:" + "a" * 200_000, "1" * 200_000 + "://"],
+                             ids=["letter-run", "scheme-then-long-password", "digit-run-scheme"])
+    def test_scrub_url_userinfo_is_linear_on_long_runs(self, text):
+        import time
+        from obsidian_utils import scrub_secrets
+        start = time.perf_counter()
+        scrub_secrets(text)
+        assert time.perf_counter() - start < 1.0
+
+    @pytest.mark.parametrize("text", [
+        "see https://db.example.com:5432/x?a=b#frag",
+        "mail alice@example.com about it",
+        "clone ssh://git@github.com/org/repo.git",
+        "git@github.com:org/repo.git",
+        "https://host:8080/path@foo",
+        "already https://[REDACTED]@db.example.com/x",
+        # JSON / quoted strings must not be merged into one match
+        '["https://host:8080","alice@example.com"]',
+        '{"u":"https://h:1","e":"a@b"}',
+    ])
+    def test_scrub_url_without_userinfo_unchanged(self, text):
+        from obsidian_utils import scrub_secrets
+        assert scrub_secrets(text) == text
+
 
 class TestRawMessageToggle:
     """H2: log_raw_messages config controls conversation logging."""
+
+    @pytest.mark.parametrize("tool,key,pad", [
+        ("Bash", "command", 92),
+        ("WebFetch", "url", 52),
+        ("WebSearch", "query", 52),
+        ("Agent", "description", 52),
+    ])
+    def test_extract_tool_uses_scrubs_before_cutting(self, tool, key, pad):
+        from obsidian_utils import extract_tool_uses
+        value = "psql " + "x" * pad + " postgres://u:" + "hunter2pass@h/db"
+        entries = [{"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": tool, "input": {key: value}}]}}]
+        details = [t["detail"] for t in extract_tool_uses(entries)]
+        assert details
+        for d in details:
+            assert "hunter2" not in d
+            # the detail keeps its non-secret text and shows the redaction
+            assert "psql" in d and "[REDACTED]" in d
+
+    @pytest.mark.parametrize("tool,key,value", [
+        ("Bash", "command", ["echo", "ok"]),
+        ("WebFetch", "url", None),
+        ("WebFetch", "url", 12345),
+        ("WebSearch", "query", {"q": "x"}),
+        ("Agent", "description", ["a", "b"]),
+    ], ids=["list-command", "none-url", "int-url", "dict-query", "list-desc"])
+    def test_extract_tool_uses_non_string_input_does_not_raise(self, tool, key, value):
+        from obsidian_utils import extract_tool_uses
+        entries = [{"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": tool, "input": {key: value}}]}}]
+        details = [t["detail"] for t in extract_tool_uses(entries)]
+        assert len(details) == 1 and isinstance(details[0], str)
+
+    def test_extract_errors_scrubs_before_cutting(self):
+        from capture_slice import render_slice_upto
+        from obsidian_utils import _extract_errors
+        err = "Error: " + "x" * 175 + " https://u:" + "hunter2" + "pass@h/db"
+        row = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "is_error": True, "content": err}]}}
+        errors = _extract_errors([row])
+        assert errors and all("hunter2" not in e for e in errors)
+        text, _ = render_slice_upto([row])
+        assert "ERROR:" in text and "hunter2" not in text
+
+    def test_build_raw_fallback_scrubs_before_cutting(self):
+        from obsidian_utils import build_raw_fallback
+        secret = "hunter2" + "pass"
+        tail = "https://alice:" + secret + "@db.example.com/x"
+        # the 1200-char cut lands inside the password
+        msg = "x" * (1200 - len("https://alice:hunter2")) + tail
+        result = build_raw_fallback(
+            [msg],
+            {"project": "test", "duration_minutes": 5},
+            assistant_msgs=["ok"],
+            config={"log_raw_messages": True},
+        )
+        assert "hunter2" not in result
+        assert "## Conversation (raw)" in result
 
     def test_build_raw_fallback_scrubs_secrets(self):
         from obsidian_utils import build_raw_fallback
