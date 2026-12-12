@@ -29,7 +29,7 @@ git rev-parse --show-toplevel
 
 If it fails (not a git repo), run `pwd` instead. Keep the printed path; the steps below call it `<REPO_ROOT>`. Every block below that runs the plugin's hooks starts with `cd '<REPO_ROOT>'`: paste the literal path, in single quotes (write a `'` inside it as `'\''`). Do not put `git` inside `$(...)` on a `cd` line: a worktree-isolated session refuses that form ("names git in a form too complex to verify", #518).
 
-`<SKILL_DIR>` is the folder this `SKILL.md` was loaded from (Claude Code prints it as "Base directory for this skill"). Paste it the same way as `<REPO_ROOT>`. The script `hooks/ob_hooks_path.py` next to this skill finds the plugin's hooks folder: a directory-source marketplace install first, then the newest numbered plugin cache, else the bare `hooks`.
+`<SKILL_DIR>` is the folder this `SKILL.md` was loaded from (Claude Code prints it as "Base directory for this skill"). Paste it the same way as `<REPO_ROOT>`. The plugin's own `hooks/ob_hooks_path.py` (two folders up from `<SKILL_DIR>`) finds the hooks folder: a directory-source marketplace install first, then the newest numbered plugin cache, else the bare `hooks`. If Step 1 fails with a traceback that names `ob_hooks_path.py`, `<SKILL_DIR>` was pasted wrong: fix it and run Step 1 again; that is not a config problem.
 
 Then run:
 

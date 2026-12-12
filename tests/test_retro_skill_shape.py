@@ -125,3 +125,24 @@ def test_helper_bootstrap():
     assert len(fenced) >= 9
     shell_lines = [line for block in fenced for line in block.splitlines()]
     assert all("$(" not in line or "git" not in line for line in shell_lines)
+
+
+def test_every_hooks_reader_gets_the_step_1_path():
+    text = SKILL.read_text(encoding="utf-8")
+    fenced = re.findall(r"^\s*```bash\n(.*?)^\s*```", text, re.MULTILINE | re.DOTALL)
+    assert all("HOOKS=$(" not in block for block in fenced)
+
+    python_readers = [block for block in fenced if 'os.environ["OB_HOOKS"]' in block]
+    assert len(python_readers) == 3
+    for block in python_readers:
+        assert any(
+            line.strip().startswith("OB_HOOKS='<HOOKS>' python3 -c '")
+            for line in block.splitlines()
+        )
+
+    shell_readers = [block for block in fenced if '"$HOOKS/' in block]
+    assert len(shell_readers) == 5
+    for block in shell_readers:
+        lines = [line.strip() for line in block.splitlines()]
+        first_use = next(i for i, line in enumerate(lines) if '"$HOOKS/' in line)
+        assert "HOOKS='<HOOKS>'" in lines[:first_use]
