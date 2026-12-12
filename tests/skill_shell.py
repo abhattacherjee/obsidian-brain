@@ -353,6 +353,10 @@ if name == "python3":
             (bin_dir / name).symlink_to(Path(path).absolute())
 
     quoted_cwd = "'" + str(cwd).replace("'", "'\\''") + "'"
+    # #561: /retro pastes Step 1's HOOKS= path as '<HOOKS>'; the model substitutes
+    # it like '<REPO_ROOT>', so the harness points it at the same fake hooks dir
+    # the stubbed `python3 -c` resolvers print.
+    quoted_hooks = "'" + str(fake_hooks).replace("'", "'\\''") + "'"
     (vault / "sessions").mkdir()
     (vault / "insights").mkdir()
     env = {
@@ -370,7 +374,7 @@ if name == "python3":
     out_path, err_path = workdir / "stdout.txt", workdir / "stderr.txt"
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
         proc = subprocess.Popen(
-            [*prefix, shutil.which("bash"), "-c", block.replace("'<REPO_ROOT>'", quoted_cwd)],
+            [*prefix, shutil.which("bash"), "-c", block.replace("'<REPO_ROOT>'", quoted_cwd).replace("'<HOOKS>'", quoted_hooks)],
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,

@@ -205,6 +205,7 @@ def _run_step_75_apply(tmp_path, swap: bool):
     traces.write_text(json.dumps(_step_75_payload()), encoding="utf-8")
     block = _step_75_apply_block().replace("'<TRACES_FILE>'", f"'{traces}'")
     block = block.replace("'<REPO_ROOT>'", f"'{REPO_ROOT}'")
+    block = block.replace("'<HOOKS>'", f"'{REPO_ROOT / 'hooks'}'")  # Step 1's HOOKS= (#561)
     vault_arg, note_arg = '"$VAULT_PATH"', "'<NOTE_PATH>'"
     assert vault_arg in block and note_arg in block
     if swap:  # scratch copy only; the SKILL file is untouched
@@ -305,6 +306,7 @@ def _run_step_1(tmp_path, block: str, precreate_work: bool = True):
         work.mkdir()
         work.chmod(0o755)
     script = block.replace("'<REPO_ROOT>'", f"'{REPO_ROOT}'")
+    script = script.replace("'<SKILL_DIR>/", f"'{REPO_ROOT / 'skills' / 'retro'}/")  # #561
     env = {**os.environ, "HOME": str(home)}
     proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True,
                           timeout=60, stdin=subprocess.DEVNULL, cwd=tmp_path)
@@ -316,6 +318,10 @@ def test_step_1_config_block_prints_work_and_makes_it_private(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert f"WORK={work}" in proc.stdout.splitlines()
     assert f"VAULT={tmp_path / 'vault'}" in proc.stdout.splitlines()
+    # #561: Step 1 resolves the hooks folder through hooks/ob_hooks_path.py; the
+    # fixture registers this checkout as a directory source, so that is the answer.
+    assert os.path.realpath(proc.stdout.split("HOOKS=", 1)[1].splitlines()[0]) == \
+        os.path.realpath(REPO_ROOT / "hooks")
     assert stat.S_IMODE(work.stat().st_mode) == 0o700
 
 

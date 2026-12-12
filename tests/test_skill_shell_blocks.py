@@ -73,7 +73,10 @@ _HEREDOC_OPEN_RE = re.compile(r"<<'(OB_[A-Za-z0-9_]+(?:_<eof4>)?)'")
 # cross those newlines; the non-greedy `.*?` stops at the first bare `")`
 # line, which is unambiguous because no line inside the resolver body ends
 # with that exact two-character sequence.
-_HOOKS_LINE_RE = re.compile(r'^HOOKS=\$\(python3 -c "\n.*?\n"\)$', re.MULTILINE | re.DOTALL)
+# Two shapes: the inline FORM B resolver, and /retro's `HOOKS='<HOOKS>'`, the
+# literal path Step 1 printed from hooks/ob_hooks_path.py (#561).
+_HOOKS_LINE_RE = re.compile(
+    r'^(?:HOOKS=\$\(python3 -c "\n.*?\n"\)|HOOKS=\'<HOOKS>\')$', re.MULTILINE | re.DOTALL)
 # The filename positional of a `write` call: 3rd quoted argument.
 _WRITE_FILENAME_RE = re.compile(r'(write "\$VAULT_PATH" "\$\w+" )"[^"]*"')
 _WRITE_FOLDER_RE = re.compile(r'write "\$VAULT_PATH" "\$(\w+)"')
@@ -107,7 +110,7 @@ _CALL_SITES = {
     "compress-514": "ff5167440d6540a7",
     "decide-262": "e6c3bc8558e8925f",
     "error-log-252": "73826d66a0ed0992",
-    "retro-454": "0d7838eddb509c3a",
+    "retro-406": "26b404ff97957915",
     "standup-325": "6f7118d056ab2fb9",
     "standup-596": "ff5167440d6540a7",
     "vault-import-285": "e5970c453d34ab44",
