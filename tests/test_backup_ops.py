@@ -145,18 +145,32 @@ def test_sigterm_is_forwarded_to_python(ops_env):
     _fake_python(ops_env, textwrap.dedent(f"""
         trap 'touch "{marker}"; exit 143' TERM
         echo started > "{ops_env['tmp']}/started"
-        while :; do sleep 0.1; done
+        while [ "$SECONDS" -lt 30 ]; do sleep 0.1; done
+        exit 99
     """))
     proc = subprocess.Popen(["/bin/bash", str(OPS / "backup-obsidian-brain.sh")], env=ops_env["env"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    deadline = time.monotonic() + 15
-    while not (ops_env["tmp"] / "started").exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    proc.send_signal(signal.SIGTERM)
-    assert proc.wait(timeout=15) == 143
-    assert marker.exists()
-    (notice,) = _notices(ops_env)
-    assert notice["argv"][notice["argv"].index("--rc") + 1] == "143"
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        deadline = time.monotonic() + 15
+        while not (ops_env["tmp"] / "started").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 143
+        assert marker.exists()
+        (notice,) = _notices(ops_env)
+        assert notice["argv"][notice["argv"].index("--rc") + 1] == "143"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        proc.stdout.close()
+        proc.stderr.close()
 
 
 # --- installer -----------------------------------------------------------------------------
