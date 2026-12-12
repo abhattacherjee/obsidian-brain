@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `/retro` loads about 8,200 fewer characters on every run (#561). The nine copies of the hooks resolver in its `SKILL.md` are gone (48,976 to 40,813 characters). Step 1 now runs the one copy in the new `hooks/ob_hooks_path.py`, found from the skill's own folder, and prints `HOOKS=`; the later steps reuse that path. The lookup order is unchanged: a directory-source marketplace install first, then the newest numbered plugin cache, else `hooks`. The path is now found once per retro instead of at every step. No step moved, and every stop and "do not" sentence is still there.
+
 ## [3.13.0] - 2026-12-11
 
 ### Added

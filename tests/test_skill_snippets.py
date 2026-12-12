@@ -116,11 +116,22 @@ def test_no_hardcoded_hooks_path():
         )
 
 
+_HELPER_BOOTSTRAP = 'runpy.run_path(sys.argv[1])["_ob_hooks"]()'
+
+
+def _uses_shared_helper(code):
+    """#561: /retro resolves once, in Step 1, through hooks/ob_hooks_path.py
+    (loaded by runpy), and later snippets read that path from OB_HOOKS. Both
+    shapes count as resolving through the helper; nothing else does."""
+    return _HELPER_BOOTSTRAP in code or 'sys.path.insert(0, os.environ["OB_HOOKS"])' in code
+
+
 def test_snippets_use_cache_glob():
-    """Every snippet that imports from hooks should use the cache glob pattern."""
+    """Every snippet that imports from hooks should use the cache glob pattern,
+    or the shared hooks/ob_hooks_path.py helper (#561)."""
     for name, code in _SNIPPETS:
         if "from obsidian_utils" in code or "from open_item_dedup" in code:
-            assert "plugins/cache/" in code, (
+            assert "plugins/cache/" in code or _uses_shared_helper(code), (
                 f"Snippet {name} imports from hooks but doesn't use "
                 "cache glob pattern for path resolution."
             )
@@ -350,6 +361,15 @@ def test_note_writer_call_sites_guard_missing_cli():
                 f"Skill {skill_name} line {lineno + 1} invokes note_writer.py "
                 "with no preceding `test -f` existence guard"
             )
+            if lines[hooks_start] == "HOOKS='<HOOKS>'":
+                # #561: the literal Step 1 printed. That skill must bootstrap
+                # the shared helper, whose resolver order is pinned by
+                # tests/test_ob_hooks_path.py, so the checks below apply there.
+                assert _HELPER_BOOTSTRAP in "\n".join(lines), (
+                    f"Skill {skill_name} line {lineno + 1} uses <HOOKS> but never "
+                    "loads hooks/ob_hooks_path.py"
+                )
+                continue
             assert "key=lambda _p:" in window, (
                 f"Skill {skill_name} line {lineno + 1} resolves $HOOKS with a "
                 "lexicographic max() — use the version-aware sort key"

@@ -220,14 +220,15 @@ print(_ob_repo())"""
 # /emerge Step 4. 81 -> 84.
 # #309: one FORM_B site in /memory-consolidate Step 0. 84 -> 85.
 # #516: one FORM_B site in /retro Step 1b (retro_autosave.py decide). 85 -> 86.
+# #561: /retro's nine sites (4 FORM_A, 5 FORM_B) now use hooks/ob_hooks_path.py. 86 -> 77.
 EXPECTED_FORM_COUNTS = {
-    FORM_A: 59,
+    FORM_A: 55,
     FORM_A_SINGLE: 2,
-    FORM_B: 21,
+    FORM_B: 16,
     FORM_C: 1,
     FORM_D: 3,
 }
-EXPECTED_SITE_COUNT = 86
+EXPECTED_SITE_COUNT = 77
 
 #: Every canonical form, mapped to its constant NAME. One table, consulted by
 #: both ``_distinct_blocks()`` and ``test_canonical_form_family_counts_are_exact``

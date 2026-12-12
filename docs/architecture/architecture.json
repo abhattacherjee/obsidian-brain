@@ -1246,6 +1246,15 @@
           "purpose": "CLI: decide [--metrics PATH] [--state PATH] [--now ISO] (#516). /retro --ship runs it in Step 1b. It runs factory-metrics.py retro-gates --since <UTC date 60 days back> --json (config key retro_autosave_metrics, default ~/.claude/factory/metrics/scripts/factory-metrics.py; a relative path is never run), reads the save gate's integer n and stamps (never the rounded rate) and prints one JSON line {mode, reason, n, stamps}. auto while stamps/n >= 95% over n >= 100 retros; ask below 90% or under 100 retros; between 90% and 95% it keeps the last answer from a latch file (retro-autosave-state.json in the secure workdir, 0o600, temp + rename). Every metrics error answers ask and leaves the latch untouched; data outcomes exit 0, a bad --now exits 2. One RetroAutosave line per decision goes to the hook log. The rule is claude-code-config#708."
         },
         {
+          "id": "ob-hooks-path-cli",
+          "name": "ob_hooks_path.py",
+          "kind": "cli",
+          "files": [
+            "hooks/ob_hooks_path.py"
+          ],
+          "purpose": "The one copy of the hooks resolver that /retro uses (#561). _ob_hooks() is byte-identical to the inline FORM_A resolver the other skills still carry: a directory-source marketplace installLocation whose hooks/ holds obsidian_utils.py, then the newest numeric plugin cache version, else the bare relative hooks. Run as a script it prints that path; /retro Step 1 loads it with runpy from the skill's base directory (the path passed in argv, never interpolated), prints HOOKS=, and the later steps paste that literal path instead of re-resolving. tests/test_ob_hooks_path.py runs the old inline blocks and the helper over the same fake layouts and asserts the same answer."
+        },
+        {
           "id": "factory-digest-cli",
           "name": "factory_digest.py",
           "kind": "cli",

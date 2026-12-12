@@ -1,4 +1,5 @@
 # Frozen from skills/retro/SKILL.md at origin/develop 44056fb (48,976 chars) for #561. Do not regenerate these lists from the edited file.
+import re
 from pathlib import Path
 
 import pytest
@@ -101,3 +102,26 @@ def test_stop_phrases_are_unique_and_present_now():
     text = SKILL.read_text(encoding="utf-8")
     for phrase in STOP_PHRASES:
         assert phrase in text
+
+
+def test_no_inline_resolver():
+    text = SKILL.read_text(encoding="utf-8")
+    assert "def _ob_hooks" not in text
+    assert "known_marketplaces.json" not in text
+
+
+def test_char_cap():
+    text = SKILL.read_text(encoding="utf-8")
+    # 48,976 chars on develop 44056fb minus the 7,000 #561 requires; counts characters, not bytes
+    assert len(text) <= 41_976
+
+
+def test_helper_bootstrap():
+    text = SKILL.read_text(encoding="utf-8")
+    assert "ob_hooks_path.py" in text
+    assert "runpy.run_path(sys.argv[1])" in text
+    # Only shell lines count: Step 1's prose warning itself names `git` and `$(...)`.
+    fenced = re.findall(r"^\s*```bash\n(.*?)^\s*```", text, re.MULTILINE | re.DOTALL)
+    assert len(fenced) >= 9
+    shell_lines = [line for block in fenced for line in block.splitlines()]
+    assert all("$(" not in line or "git" not in line for line in shell_lines)

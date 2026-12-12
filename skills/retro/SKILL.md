@@ -29,30 +29,16 @@ git rev-parse --show-toplevel
 
 If it fails (not a git repo), run `pwd` instead. Keep the printed path; the steps below call it `<REPO_ROOT>`. Every block below that runs the plugin's hooks starts with `cd '<REPO_ROOT>'`: paste the literal path, in single quotes (write a `'` inside it as `'\''`). Do not put `git` inside `$(...)` on a `cd` line: a worktree-isolated session refuses that form ("names git in a form too complex to verify", #518).
 
+`<SKILL_DIR>` is the folder this `SKILL.md` was loaded from (Claude Code prints it as "Base directory for this skill"). Paste it the same way as `<REPO_ROOT>`. The script `hooks/ob_hooks_path.py` next to this skill finds the plugin's hooks folder: a directory-source marketplace install first, then the newest numbered plugin cache, else the bare `hooks`.
+
 Then run:
 
 ```bash
 cd '<REPO_ROOT>'
 python3 -c '
-import sys, os
-import glob, json, os, re, sys
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser("~/.claude/plugins/known_marketplaces.json"))).values():
-            _s = _m.get("source") if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get("source") == "directory"):
-                continue
-            _i = _m.get("installLocation") if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, "hooks")
-            if os.path.isfile(os.path.join(_h, "obsidian_utils.py")):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser("~/.claude/plugins/cache/*/obsidian-brain/*/hooks")) if re.fullmatch("[0-9]+([.][0-9]+)*", _d.split("/")[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split("/")[-2].split(".")], _p), default="hooks")
-sys.path.insert(0, _ob_hooks())
+import os, runpy, sys
+_h = runpy.run_path(sys.argv[1])["_ob_hooks"]()
+sys.path.insert(0, _h)
 from obsidian_utils import load_config
 c = load_config()
 if not c.get("vault_path"):
@@ -65,10 +51,11 @@ _w = os.path.expanduser("~/.claude/obsidian-brain")
 os.makedirs(_w, mode=0o700, exist_ok=True)
 os.chmod(_w, 0o700)
 print("WORK=" + _w)
-'
+print("HOOKS=" + _h)
+' '<SKILL_DIR>/../../hooks/ob_hooks_path.py'
 ```
 
-Parse each output line as KEY=VALUE, splitting on the first `=`. `WORK` is a private (0o700) directory for the note and traces files that Steps 7 and 7.5 write with the Write tool; the steps below call it `<WORK>`.
+Parse each output line as KEY=VALUE, splitting on the first `=`. `WORK` is a private (0o700) directory for the note and traces files that Steps 7 and 7.5 write with the Write tool; the steps below call it `<WORK>`. `HOOKS` is the plugin's hooks folder; the steps below call it `<HOOKS>` and paste it literally, in single quotes, like `<REPO_ROOT>`. If you lose it (for example after a compaction), run Step 1 again.
 
 If the file does not exist or is invalid JSON, tell the user:
 
@@ -84,26 +71,7 @@ With `--ship`, run this as a command of its own:
 
 ```bash
 cd '<REPO_ROOT>'
-HOOKS=$(python3 -c "
-import glob, json, os, re
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser('~/.claude/plugins/known_marketplaces.json'))).values():
-            _s = _m.get('source') if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get('source') == 'directory'):
-                continue
-            _i = _m.get('installLocation') if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, 'hooks')
-            if os.path.isfile(os.path.join(_h, 'obsidian_utils.py')):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser('~/.claude/plugins/cache/*/obsidian-brain/*/hooks')) if re.fullmatch('[0-9]+([.][0-9]+)*', _d.split('/')[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split('/')[-2].split('.')], _p), default='hooks')
-print(_ob_hooks())
-")
+HOOKS='<HOOKS>'
 if ! test -f "$HOOKS/retro_autosave.py"; then echo '{"mode": "ask", "reason": "no-decide-helper", "n": null, "stamps": null}'; exit 0; fi
 python3 "$HOOKS/retro_autosave.py" decide < /dev/null || echo '{"mode": "ask", "reason": "decide-failed", "n": null, "stamps": null}'
 ```
@@ -142,26 +110,10 @@ cd '<REPO_ROOT>'
 mkdir -p "$HOME/.claude/obsidian-brain" && chmod 700 "$HOME/.claude/obsidian-brain"
 _OB_BUNDLE="$HOME/.claude/obsidian-brain/retro-bundle-$$.json"
 _OB_ERR="$HOME/.claude/obsidian-brain/retro-bundle-$$.err"
-python3 -c '
+OB_HOOKS='<HOOKS>' python3 -c '
 import sys, os, json, glob
 import glob, json, os, re, sys
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser("~/.claude/plugins/known_marketplaces.json"))).values():
-            _s = _m.get("source") if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get("source") == "directory"):
-                continue
-            _i = _m.get("installLocation") if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, "hooks")
-            if os.path.isfile(os.path.join(_h, "obsidian_utils.py")):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser("~/.claude/plugins/cache/*/obsidian-brain/*/hooks")) if re.fullmatch("[0-9]+([.][0-9]+)*", _d.split("/")[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split("/")[-2].split(".")], _p), default="hooks")
-sys.path.insert(0, _ob_hooks())
+sys.path.insert(0, os.environ["OB_HOOKS"])
 _ID_RE = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
 _raw_ids = sys.argv[1:]
 _also_ids = [a for a in _raw_ids if _ID_RE.match(a)]
@@ -449,30 +401,11 @@ Final filename: `YYYY-MM-DD-retro-<hash>.md`
 
 Example: `2026-04-05-retro-a3f2.md`
 
-First write the full note (frontmatter + body) with the **Write tool** to `<WORK>/retro-note-<draft-id>.md` (`<WORK>` from Step 1). `<draft-id>` is 8 random hex characters you pick once per run and reuse in Step 7.5, so two retros started in the same second are very unlikely to share a draft file. Call that path `<BODY_FILE>`. Then run the note-writer CLI with `--body-file`. The note text never goes into the Bash command, so a PreToolUse hook that reads command text cannot refuse the save over words the note quotes (#517). `note_writer.py` creates `$INSIGHTS_FOLDER` if needed and writes the note atomically at mode `0o600`; no `mkdir`/`chmod` needed. The `HOOKS=` line below checks the marketplace-registered directory-source install location FIRST (#278 — on a local checkout that is what loads, not the released cache), and only falls back to the plugin cache, where it sorts versions **numerically** (a plain `max()` is lexicographic and picks `3.9.0` over `3.10.0`, resolving to a cache with no `note_writer.py`); the `test -f` line turns a stale/incomplete cache into the documented `ERROR:` shape instead of a raw Python `can't open file` message:
+First write the full note (frontmatter + body) with the **Write tool** to `<WORK>/retro-note-<draft-id>.md` (`<WORK>` from Step 1). `<draft-id>` is 8 random hex characters you pick once per run and reuse in Step 7.5, so two retros started in the same second are very unlikely to share a draft file. Call that path `<BODY_FILE>`. Then run the note-writer CLI with `--body-file`. The note text never goes into the Bash command, so a PreToolUse hook that reads command text cannot refuse the save over words the note quotes (#517). `note_writer.py` creates `$INSIGHTS_FOLDER` if needed and writes the note atomically at mode `0o600`; no `mkdir`/`chmod` needed. `HOOKS` is the `<HOOKS>` path from Step 1; the `test -f` line turns a stale/incomplete cache into the documented `ERROR:` shape instead of a raw Python `can't open file` message:
 
 ```bash
 cd '<REPO_ROOT>'
-HOOKS=$(python3 -c "
-import glob, json, os, re
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser('~/.claude/plugins/known_marketplaces.json'))).values():
-            _s = _m.get('source') if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get('source') == 'directory'):
-                continue
-            _i = _m.get('installLocation') if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, 'hooks')
-            if os.path.isfile(os.path.join(_h, 'obsidian_utils.py')):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser('~/.claude/plugins/cache/*/obsidian-brain/*/hooks')) if re.fullmatch('[0-9]+([.][0-9]+)*', _d.split('/')[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split('/')[-2].split('.')], _p), default='hooks')
-print(_ob_hooks())
-")
+HOOKS='<HOOKS>'
 if ! test -f "$HOOKS/note_writer.py"; then echo "ERROR: note_writer.py not found under $HOOKS - resolution checks the marketplace registered install location first, then falls back to the plugin cache; neither path produced a hooks directory containing it. Verify the obsidian-brain install resolved at $HOOKS is complete (git pull for a directory-source checkout, or run /plugin marketplace update for a cache install), then retry." >&2; exit 1; fi
 python3 "$HOOKS/note_writer.py" write "$VAULT_PATH" "$INSIGHTS_FOLDER" "YYYY-MM-DD-retro-<hash>.md" --body-file '<BODY_FILE>'
 ```
@@ -485,26 +418,10 @@ If the error is `note already exists`, the 4-hex filename hash collided with a n
 
 ```bash
 cd '<REPO_ROOT>'
-python3 -c '
+OB_HOOKS='<HOOKS>' python3 -c '
 import sys, os, glob
 import glob, json, os, re, sys
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser("~/.claude/plugins/known_marketplaces.json"))).values():
-            _s = _m.get("source") if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get("source") == "directory"):
-                continue
-            _i = _m.get("installLocation") if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, "hooks")
-            if os.path.isfile(os.path.join(_h, "obsidian_utils.py")):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser("~/.claude/plugins/cache/*/obsidian-brain/*/hooks")) if re.fullmatch("[0-9]+([.][0-9]+)*", _d.split("/")[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split("/")[-2].split(".")], _p), default="hooks")
-sys.path.insert(0, _ob_hooks())
+sys.path.insert(0, os.environ["OB_HOOKS"])
 from obsidian_utils import mark_retro_classification_pending
 print(mark_retro_classification_pending(sys.argv[1], sys.argv[2]))
 ' "<current-session-id>" '<NOTE_PATH>'
@@ -522,26 +439,7 @@ The retro is **not done** when the file is written. The literal next action afte
 
 ```bash
 cd '<REPO_ROOT>'
-HOOKS=$(python3 -c "
-import glob, json, os, re
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser('~/.claude/plugins/known_marketplaces.json'))).values():
-            _s = _m.get('source') if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get('source') == 'directory'):
-                continue
-            _i = _m.get('installLocation') if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, 'hooks')
-            if os.path.isfile(os.path.join(_h, 'obsidian_utils.py')):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser('~/.claude/plugins/cache/*/obsidian-brain/*/hooks')) if re.fullmatch('[0-9]+([.][0-9]+)*', _d.split('/')[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split('/')[-2].split('.')], _p), default='hooks')
-print(_ob_hooks())
-")
+HOOKS='<HOOKS>'
 if ! test -f "$HOOKS/retro_trace.py"; then echo "ERROR: retro_trace.py not found under $HOOKS - verify the obsidian-brain install resolved there is complete (git pull for a directory-source checkout, or /plugin marketplace update for a cache install), then retry." >&2; exit 1; fi
 python3 "$HOOKS/retro_trace.py" items '<NOTE_PATH>'
 ```
@@ -564,26 +462,7 @@ python3 "$HOOKS/retro_trace.py" items '<NOTE_PATH>'
 
 ```bash
 cd '<REPO_ROOT>'
-HOOKS=$(python3 -c "
-import glob, json, os, re
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser('~/.claude/plugins/known_marketplaces.json'))).values():
-            _s = _m.get('source') if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get('source') == 'directory'):
-                continue
-            _i = _m.get('installLocation') if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, 'hooks')
-            if os.path.isfile(os.path.join(_h, 'obsidian_utils.py')):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser('~/.claude/plugins/cache/*/obsidian-brain/*/hooks')) if re.fullmatch('[0-9]+([.][0-9]+)*', _d.split('/')[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split('/')[-2].split('.')], _p), default='hooks')
-print(_ob_hooks())
-")
+HOOKS='<HOOKS>'
 if ! test -f "$HOOKS/retro_trace.py"; then echo "ERROR: retro_trace.py not found under $HOOKS - verify the obsidian-brain install resolved there is complete (git pull for a directory-source checkout, or /plugin marketplace update for a cache install), then retry." >&2; exit 1; fi
 python3 "$HOOKS/retro_trace.py" apply "$VAULT_PATH" '<NOTE_PATH>' --traces-file '<TRACES_FILE>'
 ```
@@ -595,26 +474,10 @@ python3 "$HOOKS/retro_trace.py" apply "$VAULT_PATH" '<NOTE_PATH>' --traces-file 
 
    ```bash
    cd '<REPO_ROOT>'
-   python3 -c '
+   OB_HOOKS='<HOOKS>' python3 -c '
    import sys, os, glob
    import glob, json, os, re, sys
-   def _ob_hooks():
-       try:
-           for _m in json.load(open(os.path.expanduser("~/.claude/plugins/known_marketplaces.json"))).values():
-               _s = _m.get("source") if isinstance(_m, dict) else None
-               if not (isinstance(_s, dict) and _s.get("source") == "directory"):
-                   continue
-               _i = _m.get("installLocation") if isinstance(_m, dict) else None
-               if not (isinstance(_i, str) and os.path.isabs(_i)):
-                   continue
-               _h = os.path.join(_i, "hooks")
-               if os.path.isfile(os.path.join(_h, "obsidian_utils.py")):
-                   return _h
-       except Exception:
-           pass
-       _c = [_d for _d in glob.glob(os.path.expanduser("~/.claude/plugins/cache/*/obsidian-brain/*/hooks")) if re.fullmatch("[0-9]+([.][0-9]+)*", _d.split("/")[-2])]
-       return max(_c, key=lambda _p: ([int(_n) for _n in _p.split("/")[-2].split(".")], _p), default="hooks")
-   sys.path.insert(0, _ob_hooks())
+   sys.path.insert(0, os.environ["OB_HOOKS"])
    from obsidian_utils import clear_retro_classification_pending, retro_gate_untraced
    untraced = retro_gate_untraced(sys.argv[1])
    if clear_retro_classification_pending(sys.argv[1]):
@@ -636,26 +499,7 @@ Step 7.5 has cleared the gate, so the note is final. Start the lesson update for
 
 ```bash
 cd '<REPO_ROOT>'
-HOOKS=$(python3 -c "
-import glob, json, os, re
-def _ob_hooks():
-    try:
-        for _m in json.load(open(os.path.expanduser('~/.claude/plugins/known_marketplaces.json'))).values():
-            _s = _m.get('source') if isinstance(_m, dict) else None
-            if not (isinstance(_s, dict) and _s.get('source') == 'directory'):
-                continue
-            _i = _m.get('installLocation') if isinstance(_m, dict) else None
-            if not (isinstance(_i, str) and os.path.isabs(_i)):
-                continue
-            _h = os.path.join(_i, 'hooks')
-            if os.path.isfile(os.path.join(_h, 'obsidian_utils.py')):
-                return _h
-    except Exception:
-        pass
-    _c = [_d for _d in glob.glob(os.path.expanduser('~/.claude/plugins/cache/*/obsidian-brain/*/hooks')) if re.fullmatch('[0-9]+([.][0-9]+)*', _d.split('/')[-2])]
-    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split('/')[-2].split('.')], _p), default='hooks')
-print(_ob_hooks())
-")
+HOOKS='<HOOKS>'
 if ! test -f "$HOOKS/retro_rollup.py"; then echo "lesson update skipped: retro_rollup.py not found under $HOOKS"; exit 0; fi
 mkdir -p -m 700 "$HOME/.claude/obsidian-brain"
 LESSONS=$(python3 -c '
