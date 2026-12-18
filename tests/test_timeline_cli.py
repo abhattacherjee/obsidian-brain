@@ -78,9 +78,13 @@ def test_show_leaves_unindexed_notes_out(fixture_index, monkeypatch):
     assert Path(db).read_bytes() == before
 
 
-@pytest.mark.parametrize("bad_date", ["", "2026-12-1", "2026-12-01T10:00"])
-def test_malformed_session_date_does_not_hide_timeline(fixture_index, bad_date):
+@pytest.mark.parametrize(("bad_date", "valid_sessions"), [
+    ("", 5), ("", 6), ("2026-12-1", 6), ("2026-12-01T10:00", 6),
+])
+def test_malformed_session_date_does_not_count_toward_minimum(fixture_index, bad_date, valid_sessions):
     notes, db = fixture_index
+    if valid_sessions == 5:
+        (notes / "2026-12-01-test-5.md").unlink()
     invalid = notes / "malformed.md"
     invalid.write_text(
         f"---\ntype: claude-session\nproject: Test\ndate: {bad_date}\n---\n"
@@ -91,8 +95,11 @@ def test_malformed_session_date_does_not_hide_timeline(fixture_index, bad_date):
     with closing(timeline.vault_index.connect_read_only(db)) as conn:
         assert conn.execute("SELECT date FROM notes WHERE path = ?", (str(invalid),)).fetchone() == (bad_date,)
     result = timeline.render(db, "test", today=date(2026, 12, 1))
-    assert result.startswith("### Timeline — 6 sessions")
-    assert "Malformed date" not in result
+    if valid_sessions == 5:
+        assert result == ""
+    else:
+        assert result.startswith("### Timeline — 6 sessions")
+        assert "Malformed date" not in result
     assert timeline_cli.run_show("test", today=date(2026, 12, 1), db_path=db) == result
 
 
