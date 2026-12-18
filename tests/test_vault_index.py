@@ -827,10 +827,10 @@ class TestRebuildIndex:
             "preserved", "pruned_orphans", "backfilled",
         }
         assert set(preserve_stats["preserved"]) == {
-            "access_log", "themes", "theme_members"
+            "access_log", "themes", "theme_members", "timeline_rollups"
         }
         assert set(preserve_stats["pruned_orphans"]) == {
-            "access_log", "themes", "theme_members",
+            "access_log", "themes", "theme_members", "timeline_rollups",
         }
 
         full_stats = vault_index.rebuild_index(

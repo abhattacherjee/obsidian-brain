@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Timeline core groups past sessions into calendar periods, fits them to a line budget, and reads cached summaries without a model call (#546). Use `timeline_cli.py show` or `status` to inspect it when enabled. A default `/vault-reindex` preserves cached rollups for projects with indexed sessions.
+
 ### Fixed
 - The backup SIGTERM test no longer leaves a fake python running when it fails (#572). The fake child now exits on its own after 30 seconds. The test also kills the wrapper's process group in a `finally`. Before, one leftover from a failed run looped for almost 9 days.
 

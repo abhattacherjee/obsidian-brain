@@ -1,6 +1,6 @@
 ---
 name: vault-reindex
-description: Rebuild the SQLite FTS5 vault index. Non-destructive by default — preserves Friston activation data (access_log, themes, theme_members); only regenerates derivable tables. Opt into `--full` for a complete wipe.
+description: Rebuild the SQLite FTS5 vault index. Non-destructive by default — preserves Friston activation data (access_log, themes, theme_members) and cached Timeline rollups; only regenerates derivable tables. Opt into `--full` for a complete wipe.
 metadata:
   version: 2.0.0
 ---
@@ -13,8 +13,8 @@ Regenerates the `notes` and `notes_fts` tables from on-disk state. Use when the 
 
 ## Modes
 
-- **Default (`/vault-reindex`)** — non-destructive. Reconciles the note index with current vault contents via an mtime-incremental sync: newly added notes get indexed, notes deleted from disk are removed, rows with paths outside the current scanned folders (pytest pollution, stale mounts) are cleaned up. **Preserves** `access_log` (ACT-R activation history), `themes`, and `theme_members` (cluster centroids + surprise scores). Orphaned rows whose note paths are no longer in scope are pruned. **Does not** re-tokenise unchanged notes or rebuild FTS/term_df for them — if an existing row is internally corrupted but its on-disk mtime hasn't changed, only `--full` will fix it.
-- **`/vault-reindex --full`** — destructive. Deletes the entire `~/.claude/obsidian-brain-vault.db` file and rebuilds from an empty schema. Every Friston field is lost. Required when the schema is corrupt/incompatible or when derivable tables need a clean-slate rebuild.
+- **Default (`/vault-reindex`)** — non-destructive. Reconciles the note index with current vault contents via an mtime-incremental sync: newly added notes get indexed, notes deleted from disk are removed, rows with paths outside the current scanned folders (pytest pollution, stale mounts) are cleaned up. **Preserves** `access_log` (ACT-R activation history), `themes`, and `theme_members` (cluster centroids + surprise scores). It keeps `timeline_rollups` for projects with indexed sessions and prunes rows for projects with no sessions. It also prunes note-based orphan rows. **Does not** re-tokenise unchanged notes or rebuild FTS/term_df for them — if an existing row is internally corrupted but its on-disk mtime hasn't changed, only `--full` will fix it.
+- **`/vault-reindex --full`** — destructive. Deletes the entire `~/.claude/obsidian-brain-vault.db` file and rebuilds from an empty schema. The rebuild clears Friston data and cached Timeline rollups. Required when the schema is corrupt/incompatible or when derivable tables need a clean-slate rebuild.
 
 ## Procedure
 
@@ -68,7 +68,7 @@ Stop here if config is missing.
 
 If `FULL_MODE=true`, warn the user before proceeding:
 
-> ⚠️ **Full rebuild requested.** This will **delete** `access_log`, `themes`, and `theme_members` (activation history, cluster centroids, surprise scores). These tables do not regenerate automatically — activation signal accumulates over time as you run `/recall`, `/vault-search`, and `/vault-ask`. Themes will be empty until `/consolidate` ships.
+> ⚠️ **Full rebuild requested.** This will **delete** `access_log`, `themes`, `theme_members`, and `timeline_rollups` (activation history, cluster centroids, surprise scores and cached Timeline summaries). Activation tables do not regenerate automatically — activation signal accumulates over time as you run `/recall`, `/vault-search`, and `/vault-ask`. Themes rebuild through `/consolidate`. Once Timeline rollup generation is available, each project's next `/recall` can rebuild rollups in up to `timeline_max_calls` model calls.
 >
 > Continue? Reply `yes` to confirm, anything else to cancel.
 
@@ -150,8 +150,8 @@ Parse the JSON output from Step 3. Extract:
 - `elapsed` — time in seconds
 - `by_type` — dict mapping note type to count
 - `mode` — `"preserve"` or `"full"`
-- `preserved` — dict with `access_log`, `themes`, `theme_members` counts (non-destructive mode only)
-- `pruned_orphans` — dict with `access_log`, `theme_members` pruned counts (non-destructive mode only)
+- `preserved` — dict with `access_log`, `themes`, `theme_members`, and `timeline_rollups` counts (non-destructive mode only)
+- `pruned_orphans` — dict with `access_log`, `themes`, `theme_members`, and `timeline_rollups` pruned counts (non-destructive mode only)
 - `access_log_gc` — access rows dropped because a note had more than 1,000 (the newest 1,000 per note are kept, #448); always 0 in full mode
 
 Present this report:
@@ -184,18 +184,19 @@ List every entry in `malformed_files`. If `malformed` exceeds the length of `mal
 
 **Additional section — non-destructive mode only:**
 
-> **Friston data preserved:**
+> **Index data preserved:**
 > - `access_log`: `<access_log>` activation event(s)
 > - `themes`: `<themes>` cluster(s)
 > - `theme_members`: `<theme_members>` assignment(s)
+> - `timeline_rollups`: `<timeline_rollups>` cached rollup(s)
 >
-> Pruned `<pruned_access_log>` orphaned access-log row(s) and `<pruned_theme_members>` orphaned theme-member row(s) referencing notes no longer in the current index scope (either deleted from disk or outside the scanned folders).
+> Pruned `<pruned_access_log>` orphaned access-log row(s) and `<pruned_theme_members>` orphaned theme-member row(s) referencing notes no longer in the current index scope (either deleted from disk or outside the scanned folders). Removed `<pruned_themes>` empty theme(s) and `<pruned_timeline_rollups>` rollup(s) for projects with no indexed sessions.
 
-If both pruned counts are 0, replace the pruning line with `No orphan rows to prune.`.
+If all four reported pruned counts are 0, replace the pruning line with `No orphan rows to prune.`.
 
 **Additional section — full mode only:**
 
-> ⚠️ **Friston data cleared:** `access_log`, `themes`, and `theme_members` are now empty. Activation signal will rebuild as you use the vault.
+> ⚠️ **Friston data cleared:** `access_log`, `themes`, and `theme_members` are now empty. Activation signal will rebuild as you use the vault. The full rebuild also cleared `timeline_rollups`.
 
 If `inserted`, `skipped`, and `unreadable_dirs` are all 0, also tell the user:
 

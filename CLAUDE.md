@@ -39,6 +39,7 @@ python3 hooks/obsidian_context_snapshot.py
 - `hooks/obsidian_session_hint.py` — SessionStart: injects last-session context hint for the current project.
 - `hooks/obsidian_context_snapshot.py` — PreCompact: saves context snapshot before compression.
 - `hooks/retro_rollup.py` — retro lessons CLI (`update`, `rebuild`, `refresh-tracking`, `report`, `backfill`, `match`). It uses `hooks/lessons_corpus.py` (items, TF-IDF candidates), `hooks/lessons_verify.py` (Haiku verifier, SQLite verdict cache), `hooks/lessons_group.py` (star lessons, ids, tracking, buckets), `hooks/lessons_match.py` (issue, memory and rule documents, TF-IDF ranking and the Haiku gate that match an untracked lesson to existing tracking, #473) and `hooks/lessons_notes.py` (lesson notes, report). State lives in `~/.claude/obsidian-brain/` (`lessons-state.json`, `lessons-verdicts.db`); `retired.json` (merged and split lesson ids) sits beside the lesson notes in `<insights_folder>/lessons/`.
+- `hooks/timeline.py` — Builds and renders the read-only session timeline. `hooks/timeline_store.py` reads cached rollups, and `hooks/timeline_cli.py` provides `show` and `status`.
 - `templates/` — Markdown templates for each note type (session, insight, decision, error-fix, snapshot, imported-session).
 - `dashboards/` — Dataview query templates installed to the user's vault.
 
