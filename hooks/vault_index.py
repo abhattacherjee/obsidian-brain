@@ -252,6 +252,7 @@ def timeline_notes(
     db_path: str, kind: str, names: tuple[str, ...], paths: tuple[str, ...] = (),
 ) -> list[tuple]:
     """Read indexed sessions and optionally fetch full bodies for selected paths."""
+    # obsidian_utils imports this module during startup.
     from obsidian_utils import same_project
 
     if kind != "leaves":
@@ -1825,6 +1826,7 @@ def rebuild_index(
                         "DELETE FROM theme_members "
                         "WHERE note_path NOT IN (SELECT path FROM notes)"
                     )
+                # Rollup keys are project slugs, independent of note path format.
                 from obsidian_utils import slugify
 
                 project_keys = {

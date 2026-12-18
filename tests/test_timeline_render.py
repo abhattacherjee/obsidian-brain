@@ -99,15 +99,20 @@ def test_disabled_render_does_not_read_index(db, monkeypatch):
     monkeypatch.setattr(timeline, "load_config", lambda **kwargs: {
         "timeline_enabled": False, "timeline_lines": 40,
     })
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("disabled render read the index")
+
+    monkeypatch.setattr(vault_index, "connect_read_only", unexpected_read)
     assert timeline.render(db, "project") == ""
 
 
 def test_leaf_text_ignores_non_summary_edits():
     body = "## Summary\n\nOne result.\n\n## Key Decisions\n\n- Picked A\n- Picked B\n- Skipped C"
-    leaf = timeline._leaf("note.md", "2026-12-01", body)
+    leaf = timeline._leaf("note.md", TODAY, body)
     assert leaf.text == "One result. Decisions: Picked A; Picked B"
     assert leaf.fingerprint == timeline._leaf(
-        "note.md", "2026-12-01", body + "\n\n## Next Steps\n\n- [x] Done"
+        "note.md", TODAY, body + "\n\n## Next Steps\n\n- [x] Done"
     ).fingerprint
 
 

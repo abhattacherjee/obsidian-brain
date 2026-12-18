@@ -217,11 +217,11 @@ def _cut(text: str, limit: int) -> str:
     return prefix.rstrip() + "…"
 
 
-def _leaf(path: str, day: str, body: str) -> Leaf:
+def _leaf(path: str, day: date, body: str) -> Leaf:
     section = _section(body, "Summary")
     summary = " ".join(re.split(r"\r?\n[ \t]*\r?\n", section, maxsplit=1)[0].split())
     if not summary or RAW_SUMMARY_MARKER in summary:
-        return Leaf(path, date.fromisoformat(day), "", "")
+        return Leaf(path, day, "", "")
     decisions = []
     for line in _section(body, "Key Decisions").splitlines():
         bullet = re.match(r"^\s*[-*+]\s+(.+)", line)
@@ -232,11 +232,17 @@ def _leaf(path: str, day: str, body: str) -> Leaf:
     text = _cut(summary, 240)
     if decisions:
         text += " Decisions: " + "; ".join(decisions[:2])
-    return Leaf(path, date.fromisoformat(day), summary, text)
+    return Leaf(path, day, summary, text)
 
 
 def load_leaves(db_path: str, project: str) -> tuple[Leaf, ...]:
-    rows = vault_index.timeline_notes(db_path, "leaves", (project,))
+    rows = []
+    for path, raw_day, status, body in vault_index.timeline_notes(db_path, "leaves", (project,)):
+        try:
+            day = date.fromisoformat(raw_day)
+        except (TypeError, ValueError):
+            continue
+        rows.append((path, day, status, body))
     incomplete = tuple(
         path for path, _, status, body in rows
         if status == "summarized" and not _section(body or "", "Summary")
