@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
@@ -110,6 +111,25 @@ CREATE TABLE IF NOT EXISTS theme_members (
     surprise        REAL NOT NULL DEFAULT 0.0,
     added_date      TEXT NOT NULL,
     PRIMARY KEY (theme_id, note_path)
+);
+
+CREATE TABLE IF NOT EXISTS timeline_rollups (
+    project_key TEXT NOT NULL,
+    period TEXT NOT NULL,
+    level INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'failed', 'pending')),
+    line TEXT NOT NULL DEFAULT '',
+    cited TEXT NOT NULL DEFAULT '[]',
+    children TEXT NOT NULL DEFAULT '[]',
+    leaf_count INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    fail_reason TEXT,
+    model TEXT NOT NULL DEFAULT '',
+    prompt_version TEXT NOT NULL,
+    built_at TEXT NOT NULL,
+    pending_since TEXT,
+    PRIMARY KEY (project_key, period)
 );
 
 CREATE TABLE IF NOT EXISTS term_df (
@@ -223,6 +243,46 @@ def connect_read_only(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)  # noqa: vault-db-connect -- read-only open of an explicit DB file; never creates it and never converts it to WAL
     conn.execute("PRAGMA query_only=ON")
     return conn
+
+
+TIMELINE_COLUMNS = ("path", "date", "status", "title", "type", "project", "source_session", "body")
+
+
+def timeline_notes(
+    db_path: str, kind: str, names: tuple[str, ...], paths: tuple[str, ...] = (),
+) -> list[tuple]:
+    """Read indexed sessions and optionally fetch full bodies for selected paths."""
+    # obsidian_utils imports this module during startup.
+    from obsidian_utils import same_project
+
+    if kind != "leaves":
+        raise ValueError(f"unknown timeline note kind: {kind}")
+    base_filter = "type = 'claude-session' AND date IS NOT NULL"
+    with closing(connect_read_only(db_path)) as conn:
+        projects = [
+            project for (project,) in conn.execute(
+                f"SELECT DISTINCT project FROM notes WHERE {base_filter}"
+            )
+            if project is not None and any(same_project(project, name) for name in names)
+        ]
+        rows = []
+        # Leave room for both parameter lists on SQLite builds with a 999 variable limit.
+        chunks = [paths[i:i + 400] for i in range(0, len(paths), 400)] if paths else [()]
+        body = "body" if paths else "substr(body, 1, 6000)"
+        for offset in range(0, len(projects), 400):
+            batch = projects[offset:offset + 400]
+            project_slots = ", ".join("?" for _ in batch)
+            for chunk in chunks:
+                path_filter = ""
+                if chunk:
+                    path_slots = ", ".join("?" for _ in chunk)
+                    path_filter = f" AND path IN ({path_slots})"
+                rows.extend(conn.execute(
+                    f"SELECT path, date, status, {body} FROM notes "
+                    f"WHERE {base_filter} AND project IN ({project_slots}){path_filter}",
+                    (*batch, *chunk),
+                ))
+        return rows
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
@@ -1600,16 +1660,17 @@ def rebuild_index(
     current scanned folders are removed (pytest fixture pollution cleanup).
     After the sync, orphaned ``access_log`` / ``theme_members`` rows whose
     note paths are no longer on disk are pruned and ``themes.note_count`` is
-    recomputed from the surviving memberships; themes that lose all members
-    are dropped. This mode is right for clearing pollution or bulk vault
+    recomputed from the surviving memberships. Themes that lose all members
+    are dropped. Timeline rollups survive for projects with indexed sessions.
+    This mode is right for clearing pollution or bulk vault
     edits, but it is **not** a guaranteed full rebuild of derivable index
     data for unchanged notes — if an FTS row or ``term_df`` counter has
     drifted for a note that hasn't changed on disk, only ``full=True`` will
     fix it.
 
     Opt-in ``full=True``: legacy destructive behavior. Deletes the entire DB
-    file (plus WAL/SHM) and rebuilds from an empty schema. Every Friston
-    field is lost. Required only when the schema is corrupt or incompatible,
+    file (plus WAL/SHM) and rebuilds from an empty schema. Friston data
+    and Timeline rollups are lost. Required only when the schema is corrupt or incompatible,
     or when the derivable tables need a clean-slate rebuild.
 
     Returns ``{"inserted": N, "skipped": M, "unchanged": U, "malformed": F,
@@ -1618,7 +1679,7 @@ def rebuild_index(
     (every ``_sync`` stat; ``skipped == unchanged + malformed``) plus, in
     non-destructive mode, ``"foreign_deleted"`` (rows dropped because their
     path is outside every scanned folder), ``"preserved": {...}`` and
-    ``"pruned_orphans": {...}`` reporting the Friston-table delta. Both modes
+    ``"pruned_orphans": {...}`` reporting Friston and Timeline cache counts. Both modes
     report ``"access_log_gc"``: rows dropped by gc_access_log, which
     ``pruned_orphans`` does not count (always 0 for ``full=True``).
     """
@@ -1765,6 +1826,23 @@ def rebuild_index(
                         "DELETE FROM theme_members "
                         "WHERE note_path NOT IN (SELECT path FROM notes)"
                     )
+                # Rollup keys are project slugs, independent of note path format.
+                from obsidian_utils import slugify
+
+                project_keys = {
+                    slugify(project) for (project,) in conn.execute(
+                        "SELECT DISTINCT project FROM notes "
+                        "WHERE type = 'claude-session' AND project IS NOT NULL"
+                    )
+                }
+                rollup_projects = {
+                    key for (key,) in conn.execute("SELECT DISTINCT project_key FROM timeline_rollups")
+                }
+                pruned_rollups = conn.executemany(
+                    "DELETE FROM timeline_rollups WHERE project_key = ?",
+                    ((key,) for key in sorted(rollup_projects - project_keys)),
+                ).rowcount
+                kept_rollups = conn.execute("SELECT COUNT(*) FROM timeline_rollups").fetchone()[0]
                 # Theme invariant repair: after any theme_members rows have
                 # been removed (either by _delete_note during _sync or the
                 # orphan-prune above), recompute themes.note_count from the
@@ -1821,11 +1899,13 @@ def rebuild_index(
                 "access_log": after_access,
                 "themes": after_themes,
                 "theme_members": after_members,
+                "timeline_rollups": kept_rollups,
             }
             stats["pruned_orphans"] = {
                 "access_log": before_access - after_access - gc_deleted,
                 "themes": before_themes - after_themes,
                 "theme_members": before_members - after_members,
+                "timeline_rollups": pruned_rollups,
             }
         finally:
             conn.close()

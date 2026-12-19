@@ -2380,6 +2380,9 @@ RAW_NOTE_MAX_TURNS = 120
 _CONFIG_PATH = Path.home() / ".claude" / "obsidian-brain-config.json"
 
 _DEFAULTS: dict = {
+    "timeline_enabled": False,
+    "timeline_lines": 40,
+    "timeline_max_calls": 8,
     "vault_path": "",
     "sessions_folder": "claude-sessions",
     "insights_folder": "claude-insights",
@@ -2468,10 +2471,11 @@ def _summarizer_cwd() -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def load_config(fresh: bool = False) -> dict:
+def load_config(fresh: bool = False, *, read_only: bool = False) -> dict:
     """Read ~/.claude/obsidian-brain-config.json, returning defaults for missing keys.
 
-    The result is cached per session as one ``config_entry`` value:
+    With ``read_only=True``, skip the session cache and leave file permissions alone.
+    Otherwise cache the result per session as one ``config_entry`` value:
     ``{"config": ..., "defaults_sig": ..., "file_sig": ...}``. A later call
     returns the cached config only while the entry still matches the current
     ``_DEFAULTS`` and the current config file. Otherwise it re-reads the file.
@@ -2497,9 +2501,9 @@ def load_config(fresh: bool = False) -> dict:
     another session's write is seen on the next call.
     """
     file_sig = _config_file_sig()
-    sid = _get_session_id_fast()
+    sid = None if read_only else _get_session_id_fast()
     sig = _defaults_signature()
-    if not fresh:
+    if not fresh and not read_only:
         entry = cache_get(sid, "config_entry")
         if (isinstance(entry, dict)
                 and entry.get("defaults_sig") == sig
@@ -2529,6 +2533,9 @@ def load_config(fresh: bool = False) -> dict:
             f"[obsidian-brain] error reading config: {exc}, using defaults",
             file=sys.stderr,
         )
+
+    if read_only:
+        return config
 
     # Auto-fix config file permissions if group/world readable
     try:
@@ -5993,6 +6000,11 @@ def slugify(text: str, max_len: int = 40) -> str:
     if len(text) > max_len:
         text = text[:max_len].rstrip("-")
     return text or "session"
+
+
+def same_project(a: str, b: str) -> bool:
+    """Match project names case-insensitively or by their filename slug."""
+    return a.lower() == b.lower() or slugify(a) == slugify(b)
 
 
 def make_filename(
