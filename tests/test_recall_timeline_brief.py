@@ -7,8 +7,18 @@ import sys
 from contextlib import closing
 
 import obsidian_utils
+import pytest
 import timeline
 import vault_index
+
+
+@pytest.fixture(autouse=True)
+def _feature_off_by_default(tmp_path_factory, monkeypatch):
+    # Never read the developer's real config: the feature is off unless a test
+    # calls _enable, which overrides this.
+    config_path = tmp_path_factory.mktemp("timeline-off") / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(obsidian_utils, "_CONFIG_PATH", config_path)
 
 
 def _write_note(path, note_type, sid, day, project, summary, extras=""):
@@ -18,6 +28,14 @@ def _write_note(path, note_type, sid, day, project, summary, extras=""):
         f"# Title\n\n## Summary\n{summary}\n",
         encoding="utf-8",
     )
+
+
+def _snapshots(sessions, sid, day, project, items):
+    for time, summary in items:
+        _write_note(
+            sessions / f"{day}-demo-{sid}-snapshot-{time}.md",
+            "claude-snapshot", sid, day, project, summary,
+        )
 
 
 def _vault(root, count=6, project="demo"):
@@ -31,15 +49,15 @@ def _vault(root, count=6, project="demo"):
             day, project, f"Completed session {i}.",
             extras="duration_minutes: 30\ngit_branch: develop\n",
         )
-    for time, summary in [
+    _snapshots(sessions, "s6", "2026-04-06", project, [
         ("100000", "Recorded the initial checkpoint."),
         ("120000", "Reviewed the implementation and recorded a detailed checkpoint with enough text to test truncation."),
         ("150000", "Verified the final checkpoint.\n\n## Key context that may be lost (summary)\n- Keep the final result.\n- Preserve the earlier context."),
-    ]:
-        _write_note(
-            sessions / f"2026-04-06-demo-s6-snapshot-{time}.md",
-            "claude-snapshot", "s6", "2026-04-06", project, summary,
-        )
+    ])
+    # A recent session that is not the newest also has a snapshot.
+    _snapshots(sessions, "s4", "2026-04-04", project, [
+        ("090000", "Checked the earlier branch state."),
+    ])
     return root
 
 
@@ -77,6 +95,7 @@ No curated insights yet for this project.
 |   | ↳ 15:00:00 |  |   Verified the final checkpoint. | — |
 | 2 | 2026-04-05 | 30m | Completed session 5. | develop |
 | 3 | 2026-04-04 | 30m | Completed session 4. | develop |
+|   | ↳ 09:00:00 |  |   Checked the earlier branch state. | — |
 | 4 | 2026-04-03 | 30m | Completed session 3. | develop |
 | 5 | 2026-04-02 | 30m | Completed session 2. | develop |
 
@@ -103,6 +122,7 @@ No curated insights yet for this project.
 |   | ↳ 15:00:00 |  |   Verified the final checkpoint. | — |
 | 2 | 2026-04-05 | 30m | Completed session 5. | develop |
 | 3 | 2026-04-04 | 30m | Completed session 4. | develop |
+|   | ↳ 09:00:00 |  |   Checked the earlier branch state. | — |
 | 4 | 2026-04-03 | 30m | Completed session 3. | develop |
 | 5 | 2026-04-02 | 30m | Completed session 2. | develop |
 
@@ -129,6 +149,7 @@ No curated insights yet for this project.
 |   | ↳ 15:00:00 |  |   Verified the final checkpoint. | — |
 | 2 | 2026-04-05 | 30m | Completed session 5. | develop |
 | 3 | 2026-04-04 | 30m | Completed session 4. | develop |
+|   | ↳ 09:00:00 |  |   Checked the earlier branch state. | — |
 | 4 | 2026-04-03 | 30m | Completed session 3. | develop |
 | 5 | 2026-04-02 | 30m | Completed session 2. | develop |
 
@@ -162,6 +183,10 @@ def test_timeline_replaces_table(tmp_path, monkeypatch):
     _enable(tmp_path, monkeypatch)
     lines = _timeline_lines(_brief(_vault(tmp_path / "vault")))
     assert 0 < sum(line.startswith("- ") for line in lines) <= 40
+    # Every session has its own line: one link per session, not just one line.
+    block = "\n".join(lines)
+    for i in range(1, 7):
+        assert f"[[2026-04-0{i}-demo-s{i}]]" in block
 
 
 def test_table_unchanged_with_five_sessions(tmp_path, monkeypatch):
@@ -216,8 +241,14 @@ def _session_manifest(output):
 def test_manifest_same_in_all_cases(tmp_path, monkeypatch):
     six = _vault(tmp_path / "six")
     five = _vault(tmp_path / "five", 5)
-    disabled_six = _session_manifest(_brief(six))
-    disabled_five = _session_manifest(_brief(five))
+
+    def brief(vault, db_name):
+        # One fresh DB per vault and call group, so no brief reuses another's index.
+        monkeypatch.setenv("OBSIDIAN_BRAIN_DB", str(tmp_path / db_name))
+        return _brief(vault)
+
+    disabled_six = _session_manifest(brief(six, "disabled-six.db"))
+    disabled_five = _session_manifest(brief(five, "disabled-five.db"))
     for manifest in (disabled_six, disabled_five):
         assert "snapshot_count: 3" in manifest
         assert sum(line.startswith("snapshot:") for line in manifest) == 3
@@ -225,10 +256,15 @@ def test_manifest_same_in_all_cases(tmp_path, monkeypatch):
         assert "  - Preserve the earlier context." in manifest
 
     _enable(tmp_path, monkeypatch)
-    assert _session_manifest(_brief(six)) == disabled_six
-    assert _session_manifest(_brief(five)) == disabled_five
+    enabled_six = brief(six, "enabled-six.db")
+    enabled_five = brief(five, "enabled-five.db")
+    assert "### Timeline" in _section(enabled_six)
+    assert "### Recent Session History" in _section(enabled_five)
+    assert "### Timeline" not in _section(enabled_five)
+    assert _session_manifest(enabled_six) == disabled_six
+    assert _session_manifest(enabled_five) == disabled_five
     monkeypatch.setattr(timeline, "render", _raise_render)
-    assert _session_manifest(_brief(six)) == disabled_six
+    assert _session_manifest(brief(six, "raising-six.db")) == disabled_six
 
 
 def test_snapshot_rows_nested_under_session_line(tmp_path, monkeypatch):
@@ -244,14 +280,60 @@ def test_snapshot_rows_nested_under_session_line(tmp_path, monkeypatch):
         "  - ↳ 12:00:00 Reviewed the implementation and recorded a detailed checkpoint with enough text ",
         "  - ↳ 15:00:00 Verified the final checkpoint.",
     ]
-    assert sum(line.startswith("  - ↳ ") for line in lines) == 3
+    # The third-newest session keeps its one snapshot directly under its own line.
+    third = next(
+        i for i, line in enumerate(lines)
+        if line.startswith("- 2026-04-04 — ") and line.endswith("[[2026-04-04-demo-s4]]")
+    )
+    assert lines[third + 1] == "  - ↳ 09:00:00 Checked the earlier branch state."
+    assert not lines[third + 2].startswith("  - ↳ ")
+    assert sum(line.startswith("  - ↳ ") for line in lines) == 4
 
 
 def test_snapshot_rows_outside_budget(tmp_path, monkeypatch):
     _enable(tmp_path, monkeypatch, lines=6)
     lines = _timeline_lines(_brief(_vault(tmp_path / "vault")))
     assert sum(line.startswith("- ") for line in lines) == 6
-    assert sum(line.startswith("  - ↳ ") for line in lines) == 3
+    assert sum(line.startswith("  - ↳ ") for line in lines) == 4
+
+
+def _vault_twelve(root, project="demo"):
+    # 12 sessions on 12 distinct days of one month; the newest has 3 snapshots.
+    sessions = root / "claude-sessions"
+    sessions.mkdir(parents=True)
+    (root / "claude-insights").mkdir()
+    for i in range(1, 13):
+        day = f"2026-04-{i:02d}"
+        _write_note(
+            sessions / f"{day}-demo-s{i}.md", "claude-session", f"s{i}",
+            day, project, f"Completed session {i}.",
+        )
+    _snapshots(sessions, "s12", "2026-04-12", project, [
+        ("100000", "First checkpoint."),
+        ("110000", "Second checkpoint."),
+        ("120000", "Third checkpoint."),
+    ])
+    return root
+
+
+def test_budget_groups_sessions(tmp_path, monkeypatch):
+    _enable(tmp_path, monkeypatch, lines=4)
+    lines = _timeline_lines(_brief(_vault_twelve(tmp_path / "vault")))
+    top = [line for line in lines if line.startswith("- ")]
+    assert 0 < len(top) <= 4
+    assert any(" sessions — " in line for line in top)
+
+
+def test_grouped_session_snapshots_not_printed(tmp_path, monkeypatch):
+    # Spec 8.1: snapshot rows print only under a session's own line. At
+    # budget 4 the 12 sessions fall into week groups, so the newest session
+    # (2026-04-12, 3 snapshots) sits inside a grouped line.
+    _enable(tmp_path, monkeypatch, lines=4)
+    output = _brief(_vault_twelve(tmp_path / "vault"))
+    lines = _timeline_lines(output)
+    assert not any(line.endswith("[[2026-04-12-demo-s12]]") for line in lines)
+    assert not any(line.startswith("  - ↳ ") for line in lines)
+    assert "snapshot_count: 3" in _session_manifest(output)
 
 
 def _access_log_count():

@@ -342,7 +342,9 @@ Then output the `CONTEXT_BRIEF` section.
 - If the brief contains `### Timeline`, print that section verbatim, including snapshot rows. Do not paraphrase or change the order.
 - If the brief contains `### Recent Session History` instead, paraphrase each session's Title column into a concise one-line summary (under ~80 characters) that captures the key accomplishment. Keep all other columns (date, duration, branch) verbatim. A Date cell like `2026-09-07 (spans 2026-09-07 to 2026-09-10)` marks a multi-day session whose summary covers the whole span (#358): keep the span text, and do not describe that row's work as done only on its start date.
 
-In the history table, snapshots appear as nested indented rows beneath their parent session (rows starting with `↳ HH:MM:SS`). Render them verbatim — do not paraphrase snapshot titles (they're already one-line summaries). Display the `snapshot:` lines from LOAD_MANIFEST as bullet points under the most-recent session in the "Loaded into this conversation" output.
+In the history table, snapshots appear as nested indented rows beneath their parent session (rows starting with `↳ HH:MM:SS`). Render them verbatim — do not paraphrase snapshot titles (they're already one-line summaries).
+
+Display the `snapshot:` lines from LOAD_MANIFEST as bullet points under the most-recent session in the "Loaded into this conversation" output.
 
 If unsummarized notes were upgraded in Step 2, also mention:
 

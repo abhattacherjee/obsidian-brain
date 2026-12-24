@@ -17,15 +17,33 @@ def test_step3_names_both_headings():
     assert "### Recent Session History" in STEP3
 
 
+def _step3_line(heading):
+    (line,) = [l for l in STEP3.splitlines() if l.startswith("- ") and heading in l]
+    return line
+
+
 def test_step3_timeline_is_verbatim():
-    assert any(
-        "### Timeline" in line and re.search(r"\bverbatim\b", line)
-        for line in STEP3.splitlines()
-    )
+    line = _step3_line("`### Timeline`")
+    assert "print that section verbatim" in line
+    assert "not print" not in line
+    assert "Do not print that" not in line
+
+
+def test_step3_table_is_paraphrased():
+    assert "paraphrase" in _step3_line("`### Recent Session History`")
 
 
 def test_edge_case_fewer_than_six_sessions():
-    assert "Fewer than 6 sessions" in EDGE_CASES
+    assert re.search(
+        r"Fewer than 6 sessions:\**.*history table is shown", EDGE_CASES
+    )
+
+
+def test_description_mentions_timeline():
+    (description,) = [
+        l for l in FRONTMATTER.splitlines() if l.startswith("description:")
+    ]
+    assert "Timeline" in description
 
 
 def test_version_bumped():
