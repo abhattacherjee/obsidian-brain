@@ -24,13 +24,18 @@ def _step3_line(heading):
 
 def test_step3_timeline_is_verbatim():
     line = _step3_line("`### Timeline`")
-    assert "print that section verbatim" in line
-    assert "not print" not in line
-    assert "Do not print that" not in line
+    lowered = line.lower()
+    assert "print that section verbatim" in lowered
+    assert "not print" not in lowered
+    assert "never print" not in lowered
+    before = lowered.split("print that section verbatim", 1)[0].split()[-3:]
+    assert not {"not", "never"} & set(before)
 
 
 def test_step3_table_is_paraphrased():
-    assert "paraphrase" in _step3_line("`### Recent Session History`")
+    line = _step3_line("`### Recent Session History`").lower()
+    assert "paraphrase each session's title column" in line
+    assert "do not paraphrase" not in line
 
 
 def test_edge_case_fewer_than_six_sessions():

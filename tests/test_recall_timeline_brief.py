@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import sys
 from contextlib import closing
@@ -58,6 +59,10 @@ def _vault(root, count=6, project="demo"):
     _snapshots(sessions, "s4", "2026-04-04", project, [
         ("090000", "Checked the earlier branch state."),
     ])
+    # The fifth-newest session, the last one the brief lists, has one too.
+    _snapshots(sessions, "s2", "2026-04-02", project, [
+        ("080000", "Noted the oldest listed session state."),
+    ])
     return root
 
 
@@ -98,6 +103,7 @@ No curated insights yet for this project.
 |   | ↳ 09:00:00 |  |   Checked the earlier branch state. | — |
 | 4 | 2026-04-03 | 30m | Completed session 3. | develop |
 | 5 | 2026-04-02 | 30m | Completed session 2. | develop |
+|   | ↳ 08:00:00 |  |   Noted the oldest listed session state. | — |
 
 """
 
@@ -125,6 +131,7 @@ No curated insights yet for this project.
 |   | ↳ 09:00:00 |  |   Checked the earlier branch state. | — |
 | 4 | 2026-04-03 | 30m | Completed session 3. | develop |
 | 5 | 2026-04-02 | 30m | Completed session 2. | develop |
+|   | ↳ 08:00:00 |  |   Noted the oldest listed session state. | — |
 
 """
 
@@ -152,6 +159,7 @@ No curated insights yet for this project.
 |   | ↳ 09:00:00 |  |   Checked the earlier branch state. | — |
 | 4 | 2026-04-03 | 30m | Completed session 3. | develop |
 | 5 | 2026-04-02 | 30m | Completed session 2. | develop |
+|   | ↳ 08:00:00 |  |   Noted the oldest listed session state. | — |
 
 """
 
@@ -287,14 +295,20 @@ def test_snapshot_rows_nested_under_session_line(tmp_path, monkeypatch):
     )
     assert lines[third + 1] == "  - ↳ 09:00:00 Checked the earlier branch state."
     assert not lines[third + 2].startswith("  - ↳ ")
-    assert sum(line.startswith("  - ↳ ") for line in lines) == 4
+    # The fifth-newest session keeps its snapshot directly under its own line.
+    fifth = next(
+        i for i, line in enumerate(lines)
+        if line.startswith("- 2026-04-02 — ") and line.endswith("[[2026-04-02-demo-s2]]")
+    )
+    assert lines[fifth + 1] == "  - ↳ 08:00:00 Noted the oldest listed session state."
+    assert sum(line.startswith("  - ↳ ") for line in lines) == 5
 
 
 def test_snapshot_rows_outside_budget(tmp_path, monkeypatch):
     _enable(tmp_path, monkeypatch, lines=6)
     lines = _timeline_lines(_brief(_vault(tmp_path / "vault")))
     assert sum(line.startswith("- ") for line in lines) == 6
-    assert sum(line.startswith("  - ↳ ") for line in lines) == 4
+    assert sum(line.startswith("  - ↳ ") for line in lines) == 5
 
 
 def _vault_twelve(root, project="demo"):
@@ -316,12 +330,27 @@ def _vault_twelve(root, project="demo"):
     return root
 
 
+def _covers_day(line, day):
+    """True when a top-level line is the session on, or a range covering, 2026-04-<day>."""
+    if line.startswith(f"- 2026-04-{day:02d} — "):
+        return True
+    ranged = re.search(r"\(Apr (\d+)[–-](\d+)\)", line)
+    return bool(ranged) and int(ranged.group(1)) <= day <= int(ranged.group(2))
+
+
 def test_budget_groups_sessions(tmp_path, monkeypatch):
     _enable(tmp_path, monkeypatch, lines=4)
     lines = _timeline_lines(_brief(_vault_twelve(tmp_path / "vault")))
     top = [line for line in lines if line.startswith("- ")]
     assert 0 < len(top) <= 4
     assert any(" sessions — " in line for line in top)
+    # The lines account for all 12 sessions, and the newest period is shown.
+    total = 0
+    for line in top:
+        grouped = re.search(r" · (\d+) sessions — ", line)
+        total += int(grouped.group(1)) if grouped else 1
+    assert total == 12
+    assert any(_covers_day(line, 12) for line in top)
 
 
 def test_grouped_session_snapshots_not_printed(tmp_path, monkeypatch):
@@ -333,6 +362,8 @@ def test_grouped_session_snapshots_not_printed(tmp_path, monkeypatch):
     lines = _timeline_lines(output)
     assert not any(line.endswith("[[2026-04-12-demo-s12]]") for line in lines)
     assert not any(line.startswith("  - ↳ ") for line in lines)
+    top = [line for line in lines if line.startswith("- ")]
+    assert any(_covers_day(line, 12) for line in top)
     assert "snapshot_count: 3" in _session_manifest(output)
 
 
