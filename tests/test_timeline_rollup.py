@@ -304,6 +304,42 @@ def test_a_token_split_by_the_body_cut_leaves_no_fragment(days):
     assert leaf_.text == "Rotated the key"
 
 
+def padded_leaf(days, before, after, at, position):
+    """Index s0 with ``after`` padded so that ``after[at]`` is body character ``position``."""
+    def body_of(padding):
+        days.session("2026-11-24", "s0").write_text(
+            "---\ntype: claude-session\nproject: demo\ndate: 2026-11-24\nstatus: summarized\n---\n"
+            f"## Summary\n\n{before}{' ' * padding}{after}", encoding="utf-8")
+        sync(days)
+        with closing(vault_index._connect(days.db)) as conn:
+            return conn.execute("SELECT body FROM notes WHERE path LIKE '%/s0.md'").fetchone()[0]
+
+    body = body_of(position - body_of(1).index(after) - at + 1)
+    assert body[position] == after[at]
+    (found,) = [x for x in timeline.load_leaves(days.db, "demo") if x.basename == "s0"]
+    return body, found
+
+
+def test_a_whole_body_of_the_limit_keeps_its_last_word(days):
+    after = "was cancelled."
+    body, found = padded_leaf(
+        days, "The release", after, len(after) - 1, vault_index.TIMELINE_BODY_CHARS - 1)
+    assert len(body) == vault_index.TIMELINE_BODY_CHARS
+    assert found.summary == "The release was cancelled."
+
+
+@pytest.mark.parametrize("offset", [-1, 0], ids=["space-last-kept", "space-first-cut"])
+def test_a_cut_between_words_keeps_the_word_before_it(days, offset):
+    # The space between the words is the last kept character, or the first cut off.
+    after = "done later"
+    body, found = padded_leaf(
+        days, "keep", after, after.index(" "), vault_index.TIMELINE_BODY_CHARS + offset)
+    if offset == 0:
+        assert body[vault_index.TIMELINE_BODY_CHARS - 1] == "e"
+    assert len(body) > vault_index.TIMELINE_BODY_CHARS
+    assert found.summary == "keep done"
+
+
 def test_all_empty_period_gets_no_call_and_no_row(days):
     for name in ("s0", "s1"):
         days.session("2026-11-24", name, RAW_SUMMARY_MARKER)
@@ -656,8 +692,16 @@ def test_an_unexpected_error_keeps_the_later_replies(days, monkeypatch, where):
     class Pool(timeline.ThreadPoolExecutor):
         def submit(self, fn, *args):
             future = super().submit(fn, *args)
-            # Runs once the future is finished, so it is handed out first.
-            future.add_done_callback(lambda done: done.exception() and failed.set())
+            real_result = future.result
+
+            def result(timeout=None):
+                try:
+                    return real_result(timeout)
+                except RuntimeError:
+                    failed.set()  # the build has now taken the failure
+                    raise
+
+            future.result = result
             return future
 
     def reply(prompt):

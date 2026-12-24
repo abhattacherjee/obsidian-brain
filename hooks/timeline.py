@@ -283,9 +283,13 @@ def load_leaves(db_path: str, project: str) -> tuple[Leaf, ...]:
             day = date.fromisoformat(raw_day)
         except (TypeError, ValueError):
             continue
-        # A cut body can end in half a secret, which scrubbing would not match.
-        if body and len(body) == vault_index.TIMELINE_BODY_CHARS and not body[-1].isspace():
-            body = body[:-len(body.split()[-1])]
+        limit = vault_index.TIMELINE_BODY_CHARS
+        if body and len(body) > limit:
+            # A cut inside a word can leave half a secret, which scrubbing would not match.
+            inside_word = not (body[limit - 1].isspace() or body[limit].isspace())
+            body = body[:limit]
+            if inside_word:
+                body = body[:-len(body.split()[-1])]
         rows.append((path, day, status, body))
     incomplete = tuple(
         path for path, _, status, body in rows

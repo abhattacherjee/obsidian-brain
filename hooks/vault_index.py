@@ -248,7 +248,7 @@ def connect_read_only(db_path: str) -> sqlite3.Connection:
 TIMELINE_COLUMNS = ("path", "date", "status", "title", "type", "project", "source_session", "body")
 
 
-TIMELINE_BODY_CHARS = 6_000  # how much of a body the first timeline read returns
+TIMELINE_BODY_CHARS = 6_000  # the first timeline read returns one more, to show a cut
 
 
 def timeline_notes(
@@ -271,7 +271,7 @@ def timeline_notes(
         rows = []
         # Leave room for both parameter lists on SQLite builds with a 999 variable limit.
         chunks = [paths[i:i + 400] for i in range(0, len(paths), 400)] if paths else [()]
-        body = "body" if paths else f"substr(body, 1, {TIMELINE_BODY_CHARS})"
+        body = "body" if paths else f"substr(body, 1, {TIMELINE_BODY_CHARS + 1})"
         for offset in range(0, len(projects), 400):
             batch = projects[offset:offset + 400]
             project_slots = ", ".join("?" for _ in batch)
