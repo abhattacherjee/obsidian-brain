@@ -287,6 +287,23 @@ def test_entry_text_is_scrubbed_before_it_is_sent(days):
     assert re.search(r"Rotated \S*REDACTED\S* yesterday\.", days.prompts[0])
 
 
+def test_a_token_split_by_the_body_cut_leaves_no_fragment(days):
+    token, cut = "ghp_" + "a1B2" * 9, vault_index.TIMELINE_BODY_CHARS
+
+    def body_of(padding):
+        days.session("2026-11-24", "s0", "Rotated the key" + " " * padding + token + " after.")
+        sync(days)
+        with closing(vault_index._connect(days.db)) as conn:
+            return conn.execute("SELECT body FROM notes WHERE path LIKE '%/s0.md'").fetchone()[0]
+
+    padding = cut - 14 - body_of(1).index(token) + 1  # 14 token characters before the cut
+    body = body_of(padding)
+    assert body[:cut].endswith(token[:14]) and len(body) > cut
+    (leaf_,) = [x for x in timeline.load_leaves(days.db, "demo") if x.basename == "s0"]
+    assert token[:4] not in leaf_.text + leaf_.summary
+    assert leaf_.text == "Rotated the key"
+
+
 def test_all_empty_period_gets_no_call_and_no_row(days):
     for name in ("s0", "s1"):
         days.session("2026-11-24", name, RAW_SUMMARY_MARKER)
@@ -356,7 +373,20 @@ def test_line_cleaning(days, line, stored):
     reply_with(days, line=line)
     days.build()
     got = days.rows["2026-11-24"]["line"]
-    assert got == stored and len(got) <= 180 and "http" not in got
+    assert got == stored and len(got) <= 180 and "http" not in got and "](" not in got
+
+
+@pytest.mark.parametrize("line", [
+    "See ![x](http://h/a_(b_(c)).png) now",
+    "[a [b [c]]](http://h)",
+    "Joined ][[(http://h) by a removal",
+    "Joined ghp_" + "a1B2" * 9 + "(http://h) by scrubbing",
+], ids=["deep-url", "deep-text", "after-brackets", "after-scrub"])
+def test_line_keeps_no_markdown_link(days, line):
+    reply_with(days, line=line)
+    days.build()
+    got = days.rows["2026-11-24"]["line"]
+    assert got and "](" not in got
 
 
 @pytest.mark.parametrize("line", ["[" * 2000, "[(" * 1000, "[a](" * 500],
@@ -526,8 +556,8 @@ def test_deadline_defers_calls_that_have_not_started(days, monkeypatch):
     assert result["deferred"] == {"deadline": 2} and result["pending"] == 2
 
 
-def test_a_call_starts_just_inside_the_deadline(days, monkeypatch):
-    clock = itertools.chain([0.0], itertools.repeat(149.0))
+def test_a_call_starts_at_the_deadline(days, monkeypatch):
+    clock = itertools.chain([0.0], itertools.repeat(150.0))
     monkeypatch.setattr(timeline.time, "monotonic", lambda: next(clock))
     assert days.build()["calls"] == 1 and len(days.prompts) == 1
 
@@ -582,14 +612,21 @@ def test_each_reply_is_saved_as_it_lands(days, monkeypatch):
 
 def test_a_failed_save_loses_only_its_own_call(days, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(timeline, "CALL_PERIODS", 1)
-    real = timeline_store.save_rows
+    real, good, tried = timeline_store.save_rows, days.reply, threading.Event()
 
     def save(db_path, project_key, rows):
         if rows[0]["period"] == "2026-11-24":
+            tried.set()
             raise vault_index.sqlite3.OperationalError("database is locked")
         real(db_path, project_key, rows)
 
+    def good_one_lands_last(prompt):
+        if "2026-11-26" in entries(prompt):
+            assert tried.wait(5)
+        return good(prompt)
+
     monkeypatch.setattr(timeline_store, "save_rows", save)
+    days.reply = good_one_lands_last
     result = days.build()
     assert (result["calls"], result["built"], result["failed"], result["pending"]) == (2, 1, 1, 1)
     assert result["reasons"] == {"save_error": 1} and result["deferred"] == {}
@@ -601,17 +638,64 @@ def test_a_failed_save_loses_only_its_own_call(days, monkeypatch, tmp_path, caps
     assert " built=1 failed=1 deferred=0 " in log and " reasons=save_error:1 " in log
 
 
+def test_a_failed_save_counts_every_period_of_its_call(days, monkeypatch):
+    def save(*args):
+        raise vault_index.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(timeline_store, "save_rows", save)
+    result = days.build()
+    assert (result["calls"], result["built"], result["failed"], result["pending"]) == (1, 0, 2, 2)
+    assert result["reasons"] == {"save_error": 2} and result["deferred"] == {}
+
+
+@pytest.mark.parametrize("where", ["call", "reply"])
+def test_an_unexpected_error_keeps_the_later_replies(days, monkeypatch, where):
+    monkeypatch.setattr(timeline, "CALL_PERIODS", 1)
+    failed, good, real = threading.Event(), days.reply, timeline._reply_rows
+
+    class Pool(timeline.ThreadPoolExecutor):
+        def submit(self, fn, *args):
+            future = super().submit(fn, *args)
+            # Runs once the future is finished, so it is handed out first.
+            future.add_done_callback(lambda done: done.exception() and failed.set())
+            return future
+
+    def reply(prompt):
+        if "2026-11-26" in entries(prompt):
+            if where == "call":
+                raise RuntimeError("boom")
+        else:
+            assert failed.wait(5)
+        return good(prompt)
+
+    def reply_rows(periods, *args):
+        if where == "reply" and periods[0].label == "2026-11-26":
+            failed.set()
+            raise RuntimeError("boom")
+        return real(periods, *args)
+
+    monkeypatch.setattr(timeline, "ThreadPoolExecutor", Pool)
+    monkeypatch.setattr(timeline, "_reply_rows", reply_rows)
+    days.reply = reply
+    with pytest.raises(RuntimeError, match="boom"):
+        days.build()
+    assert days.rows["2026-11-24"]["status"] == "ok"
+    assert days.rows["2026-11-26"]["status"] == "pending"
+
+
 @pytest.mark.parametrize(("case", "fields"), [
-    ("batch_wait", (" deferred=0 ", " reasons=batch_wait:1 ")),
-    ("max_calls", (" deferred=1 ", " reasons=max_calls:1 ")),
+    ("batch_wait", (" deferred=0 ", " reasons=batch_wait:2 ")),
+    ("max_calls", (" deferred=2 ", " reasons=max_calls:2 ")),
 ])
 def test_log_line_says_why_work_was_left(days, monkeypatch, tmp_path, case, fields):
     if case == "batch_wait":
         days.build()
         days.session("2026-11-24", "late")
+        days.session("2026-11-26", "later")
         days.build()
     else:
         monkeypatch.setattr(timeline, "CALL_PERIODS", 1)
+        days.session("2026-11-28", "s6")  # a third pending day
         days.build(max_calls=1)
     line = (tmp_path / "home/.claude/obsidian-brain-hook.log").read_text().splitlines()[-1]
     assert all(field in line for field in fields), line

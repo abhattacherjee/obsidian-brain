@@ -283,6 +283,9 @@ def load_leaves(db_path: str, project: str) -> tuple[Leaf, ...]:
             day = date.fromisoformat(raw_day)
         except (TypeError, ValueError):
             continue
+        # A cut body can end in half a secret, which scrubbing would not match.
+        if body and len(body) == vault_index.TIMELINE_BODY_CHARS and not body[-1].isspace():
+            body = body[:-len(body.split()[-1])]
         rows.append((path, day, status, body))
     incomplete = tuple(
         path for path, _, status, body in rows
@@ -565,6 +568,9 @@ def _clean_line(value) -> str:
     while found:  # a linked image needs a second pass
         text, found = MARKDOWN_LINK.subn(r"\1", text)
     text = obsidian_utils.scrub_secrets(text.replace("[[", "").replace("]]", ""))
+    # Deeper nesting gets past the pattern: with no "](" left, nothing can be a
+    # Markdown link. Last, because the removals above can join a new one.
+    text = text.replace("](", "] (")
     line = _cut(" ".join(text.split()), LINE_CHARS)
     return "" if line == "…" else line
 
@@ -639,7 +645,8 @@ def _run_calls(db_path, project_key, calls, rows, model, started) -> tuple[list[
     """Run the calls in parallel and store each reply as it lands.
 
     Returns the stored rows, how many periods could not be saved and how many
-    calls started. No transaction is open while a call runs.
+    calls started. No transaction is open while a call runs. An unexpected error
+    in one call is raised only after the other replies are saved.
     """
     def ask(periods):
         if time.monotonic() - started > BUILD_DEADLINE:
@@ -647,22 +654,27 @@ def _run_calls(db_path, project_key, calls, rows, model, started) -> tuple[list[
         prompt, ids = _prompt(periods)
         return (periods, ids, *_run_llm(prompt, model, CALL_TIMEOUT))
 
-    stored, unsaved, started_calls = [], 0, 0
+    stored, unsaved, started_calls, first_error = [], 0, 0, None
     with ThreadPoolExecutor(max_workers=PARALLEL_CALLS) as pool:
         for future in as_completed([pool.submit(ask, periods) for periods in calls]):
-            outcome = future.result()
-            if outcome is None:
-                continue
-            started_calls += 1
-            new_rows = _reply_rows(*outcome, rows, model)
             try:
-                timeline_store.save_rows(db_path, project_key, new_rows)
-            except vault_index.sqlite3.Error as exc:
-                # The other calls' replies must still be saved and logged.
-                print(f"[obsidian-brain] timeline rollups not saved: {exc}", file=sys.stderr)
-                unsaved += len(new_rows)
-                continue
-            stored += new_rows
+                outcome = future.result()
+                if outcome is None:
+                    continue
+                started_calls += 1
+                new_rows = _reply_rows(*outcome, rows, model)
+                try:
+                    timeline_store.save_rows(db_path, project_key, new_rows)
+                except vault_index.sqlite3.Error as exc:
+                    # The other calls' replies must still be saved and logged.
+                    print(f"[obsidian-brain] timeline rollups not saved: {exc}", file=sys.stderr)
+                    unsaved += len(new_rows)
+                    continue
+                stored += new_rows
+            except Exception as exc:
+                first_error = first_error or exc
+    if first_error:
+        raise first_error
     return stored, unsaved, started_calls
 
 

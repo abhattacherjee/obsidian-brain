@@ -1173,9 +1173,15 @@ class TestCorruptDB:
             with pytest.raises(sqlite3.OperationalError, match="locked"):
                 vault_index.ensure_index(str(tmp_vault), ["claude-sessions"], db_path=db_path)
             holder.execute("ROLLBACK")
-            assert holder.execute("SELECT period FROM timeline_rollups").fetchall() == [("2026-W01",)]
         finally:
             holder.close()
+        # A new connection: the holder would still see a deleted file.
+        conn = vault_index.connect_read_only(db_path)
+        try:
+            rows = conn.execute("SELECT period FROM timeline_rollups").fetchall()
+        finally:
+            conn.close()
+        assert [row[0] for row in rows] == ["2026-W01"]
 
 
 # ---------------------------------------------------------------------------
