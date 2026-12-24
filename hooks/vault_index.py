@@ -1152,7 +1152,8 @@ def _report_unreadable_dirs(stats: dict) -> None:
 def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None) -> str:
     """Create or update the vault index. Returns the DB path.
 
-    Handles corrupt DB by deleting and recreating. After the sync, trims
+    Handles corrupt DB by deleting and recreating. A locked index raises
+    sqlite3.OperationalError and is never rebuilt. After the sync, trims
     access_log when a note has more than ACCESS_LOG_KEEP_PER_NOTE rows
     (#448); a GC failure is reported and never treated as corruption.
     """
@@ -1199,6 +1200,9 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
         finally:
             conn.close()
     except sqlite3.DatabaseError as exc:
+        # A locked index is healthy: deleting it would lose data.
+        if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
+            raise
         # Corrupt DB — delete and recreate
         print(f"[vault-index] Corrupt or incompatible DB ({exc}); rebuilding {db_path}",
               file=sys.stderr)

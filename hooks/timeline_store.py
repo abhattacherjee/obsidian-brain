@@ -1,4 +1,4 @@
-"""Read and write the timeline rollup cache. The only code that names its table."""
+"""Read and write the timeline rollup cache. The only timeline code that reads or writes its table."""
 
 from contextlib import closing, contextmanager
 from pathlib import Path

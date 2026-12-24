@@ -538,7 +538,7 @@
           "files": [
             "hooks/timeline_store.py"
           ],
-          "purpose": "The only code that names the timeline_rollups table. Loads a project's rows through the query-only connection, and saves, marks pending or deletes them in short BEGIN IMMEDIATE transactions (#548)."
+          "purpose": "The only timeline code that reads or writes the timeline_rollups table. Loads a project's rows through the query-only connection, and saves, marks pending or deletes them in short BEGIN IMMEDIATE transactions (#548)."
         },
         {
           "id": "rebuild-index",

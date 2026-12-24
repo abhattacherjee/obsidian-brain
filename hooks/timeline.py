@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import unicodedata
 from calendar import monthrange
@@ -33,6 +34,7 @@ MAX_ATTEMPTS = 3  # failed tries for one fingerprint
 BATCH_COUNT = 3  # build once this many rollups are pending...
 BATCH_DAYS = 3  # ...or once one has waited this many days
 LINE_CHARS = 180
+RAW_LINE_CHARS = 2_000  # a longer model line is unusable
 CALL_PERIODS = 12
 CALL_CHARS = 24_000
 BLOCK_CHARS = 12_000
@@ -349,9 +351,14 @@ def _range_label(period: Period) -> str:
     return f"{period.label} ({start}–{end})"
 
 
+def _enabled(config) -> bool:
+    """Only a real true turns the Timeline on, not "false" or 1."""
+    return config["timeline_enabled"] is True
+
+
 def _read_view(db_path, project, today, budget):
     config = load_config(read_only=True)
-    if not config["timeline_enabled"]:
+    if not _enabled(config):
         return None
     if budget is None:
         budget = config["timeline_lines"]
@@ -483,7 +490,7 @@ def _block(period: Period, first_id: int) -> tuple[str, dict]:
     lines, ids = [f"### Period {period.label} ({count})"], {}
     for number, leaf in enumerate(shown, first_id):
         ids[f"s{number}"] = leaf.basename
-        lines.append(f"s{number} | {leaf.day} | {_cut(leaf.text, allowance)}")
+        lines.append(f"s{number} | {leaf.day} | {_cut(obsidian_utils.scrub_secrets(leaf.text), allowance)}")
     return "\n".join(lines) + "\n", ids
 
 
@@ -539,16 +546,24 @@ def _run_llm(prompt: str, model: str, timeout: int) -> tuple[str | None, str | N
     return result.stdout, None
 
 
+# A link or image: one level of brackets in its text, of parentheses in its URL.
+MARKDOWN_LINK = re.compile(
+    r"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\((?:[^()]|\([^()]*\))*\)")
+
+
 def _clean_line(value) -> str:
     """Make a model line safe to store, or return "" when nothing usable is left."""
-    if not isinstance(value, str):
+    # The length check comes first, so no pattern sees a long input.
+    if not isinstance(value, str) or len(value) > RAW_LINE_CHARS:
         return ""
     text = "".join(
         char if not unicodedata.category(char).startswith("C") else " " if char.isspace() else ""
         for char in value
     )
     text = re.sub(r"\[\[[^\[\]]*\]\]", "", text)
-    text = re.sub(r"!?\[([^\[\]]*)\]\([^()]*\)", r"\1", text)
+    found = 1
+    while found:  # a linked image needs a second pass
+        text, found = MARKDOWN_LINK.subn(r"\1", text)
     text = obsidian_utils.scrub_secrets(text.replace("[[", "").replace("]]", ""))
     line = _cut(" ".join(text.split()), LINE_CHARS)
     return "" if line == "…" else line
@@ -610,19 +625,21 @@ def _reply_rows(periods, ids, raw, reason, rows, model) -> list[dict]:
             continue
         old = rows[period.label]
         tried = old["attempts"] if row_state(period, old) == "failed" else 0
+        given_up = tried + 1 >= MAX_ATTEMPTS
         result.append(_row(
             period, status="failed", attempts=tried + 1, model=model, built_at=now,
             fail_reason=reason or ("bad_line" if period.label in found else "missing_period"),
-            pending_since=old["pending_since"],
+            # A given-up period stops waiting; changed input starts a new clock.
+            pending_since=None if given_up else old["pending_since"],
         ))
     return result
 
 
-def _run_calls(db_path, project_key, calls, rows, model, started) -> tuple[list[dict], int]:
+def _run_calls(db_path, project_key, calls, rows, model, started) -> tuple[list[dict], int, int]:
     """Run the calls in parallel and store each reply as it lands.
 
-    Returns the stored rows and how many calls started. No transaction is open
-    while a call runs.
+    Returns the stored rows, how many periods could not be saved and how many
+    calls started. No transaction is open while a call runs.
     """
     def ask(periods):
         if time.monotonic() - started > BUILD_DEADLINE:
@@ -630,7 +647,7 @@ def _run_calls(db_path, project_key, calls, rows, model, started) -> tuple[list[
         prompt, ids = _prompt(periods)
         return (periods, ids, *_run_llm(prompt, model, CALL_TIMEOUT))
 
-    stored, started_calls = [], 0
+    stored, unsaved, started_calls = [], 0, 0
     with ThreadPoolExecutor(max_workers=PARALLEL_CALLS) as pool:
         for future in as_completed([pool.submit(ask, periods) for periods in calls]):
             outcome = future.result()
@@ -638,9 +655,15 @@ def _run_calls(db_path, project_key, calls, rows, model, started) -> tuple[list[
                 continue
             started_calls += 1
             new_rows = _reply_rows(*outcome, rows, model)
-            timeline_store.save_rows(db_path, project_key, new_rows)
+            try:
+                timeline_store.save_rows(db_path, project_key, new_rows)
+            except vault_index.sqlite3.Error as exc:
+                # The other calls' replies must still be saved and logged.
+                print(f"[obsidian-brain] timeline rollups not saved: {exc}", file=sys.stderr)
+                unsaved += len(new_rows)
+                continue
             stored += new_rows
-    return stored, started_calls
+    return stored, unsaved, started_calls
 
 
 def _positive(value, name: str) -> int:
@@ -661,7 +684,7 @@ def build_rollups(db_path, project, today=None, budget=None, max_calls=None, for
         "deferred": {}, "pending": 0, "calls": 0, "waves": [], "reasons": {}, "skipped_reason": None,
     }
     config = load_config(read_only=True)
-    if not config["timeline_enabled"]:
+    if not _enabled(config):
         return {**result, "skipped_reason": "disabled"}
     if config.get("summary_pipeline") == "subagent":
         return {**result, "skipped_reason": "subagent_pipeline"}
@@ -750,16 +773,19 @@ def _build_pending(db_path, project_key, tree, cover, today, max_calls, force, m
         (label, len(_block(period, 1000)[0]), period.end) for label, period in pending.items()
     )
     calls = [[pending[label] for label in labels] for labels in calls]
-    stored, result["calls"] = _run_calls(
+    stored, unsaved, result["calls"] = _run_calls(
         db_path, project_key, calls[:max_calls], rows, model, started)
     failed = [row for row in stored if row["status"] == "failed"]
     built = len(stored) - len(failed)
     over = sum(map(len, calls[max_calls:]))
-    late = len(pending) - len(stored) - over
+    late = len(pending) - len(stored) - unsaved - over
+    reasons = Counter(row["fail_reason"] for row in failed)
+    if unsaved:
+        reasons["save_error"] = unsaved
     deferred = {name: count for name, count in (("max_calls", over), ("deadline", late)) if count}
     result.update(
-        built=built, failed=len(failed), deferred=deferred,
+        built=built, failed=len(failed) + unsaved, deferred=deferred,
         pending=len(pending) - built - sum(row["attempts"] >= MAX_ATTEMPTS for row in failed),
         waves=[1] if result["calls"] else [],
-        reasons=dict(Counter(row["fail_reason"] for row in failed)),
+        reasons=dict(reasons),
     )

@@ -327,9 +327,10 @@ It prints one JSON line. Emit exactly one status line, from the first row that f
 | `skipped_reason` is `batch_wait` | `Step 2c: P rollup(s) waiting for a batch`, where P is `pending` |
 | any other `skipped_reason` | `Step 2c: skipped (<skipped_reason>)` |
 | `needed` is 0 | `Step 2c: no rollups needed` |
+| `failed` is not 0 or `deferred` is not empty | `Step 2c: timeline rollups: built B of N in C call(s), F failed, D deferred (<reasons>)`, where B, N, C and F are `built`, `needed`, `calls` and `failed`, D is the sum of `deferred` and `<reasons>` lists the keys of `reasons` and `deferred` |
 | otherwise | `Step 2c: timeline rollups: built B of N in C call(s)`, from `built`, `needed` and `calls` |
 
-Then go to Step 3 whatever the result. Do not retry, and do not summarize the periods yourself: the Timeline marks a missing line "rollup pending", and the next `/recall` tries again.
+Then go to Step 3 whatever the result. Do not retry, and do not summarize the periods yourself: the Timeline marks a missing line "rollup pending", and a later `/recall` may build it.
 
 ### Step 3 — Build context brief (Python)
 
