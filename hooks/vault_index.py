@@ -248,6 +248,9 @@ def connect_read_only(db_path: str) -> sqlite3.Connection:
 TIMELINE_COLUMNS = ("path", "date", "status", "title", "type", "project", "source_session", "body")
 
 
+TIMELINE_BODY_CHARS = 6_000  # the first timeline read returns one more, to show a cut
+
+
 def timeline_notes(
     db_path: str, kind: str, names: tuple[str, ...], paths: tuple[str, ...] = (),
 ) -> list[tuple]:
@@ -268,7 +271,7 @@ def timeline_notes(
         rows = []
         # Leave room for both parameter lists on SQLite builds with a 999 variable limit.
         chunks = [paths[i:i + 400] for i in range(0, len(paths), 400)] if paths else [()]
-        body = "body" if paths else "substr(body, 1, 6000)"
+        body = "body" if paths else f"substr(body, 1, {TIMELINE_BODY_CHARS + 1})"
         for offset in range(0, len(projects), 400):
             batch = projects[offset:offset + 400]
             project_slots = ", ".join("?" for _ in batch)
@@ -1152,7 +1155,8 @@ def _report_unreadable_dirs(stats: dict) -> None:
 def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None) -> str:
     """Create or update the vault index. Returns the DB path.
 
-    Handles corrupt DB by deleting and recreating. After the sync, trims
+    Handles corrupt DB by deleting and recreating. A locked index raises
+    sqlite3.OperationalError and is never rebuilt. After the sync, trims
     access_log when a note has more than ACCESS_LOG_KEEP_PER_NOTE rows
     (#448); a GC failure is reported and never treated as corruption.
     """
@@ -1199,6 +1203,9 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
         finally:
             conn.close()
     except sqlite3.DatabaseError as exc:
+        # A locked index is healthy: deleting it would lose data.
+        if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
+            raise
         # Corrupt DB — delete and recreate
         print(f"[vault-index] Corrupt or incompatible DB ({exc}); rebuilding {db_path}",
               file=sys.stderr)

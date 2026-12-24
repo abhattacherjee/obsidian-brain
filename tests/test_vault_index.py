@@ -1148,6 +1148,41 @@ class TestCorruptDB:
         conn.close()
         assert count == 1
 
+    def test_locked_db_raises_and_is_kept(self, tmp_vault, monkeypatch):
+        db_path = str(tmp_vault / "test.db")
+        vault_index.ensure_index(str(tmp_vault), ["claude-sessions"], db_path=db_path)
+        _write_note(
+            tmp_vault / "claude-sessions" / "note.md",
+            {"type": "claude-session", "date": "2026-04-10", "project": "proj"},
+            body="# Session: New\n\nBody.",
+        )
+        real = vault_index._connect
+
+        def impatient(path):
+            conn = real(path)
+            conn.execute("PRAGMA busy_timeout=50")
+            return conn
+
+        monkeypatch.setattr(vault_index, "_connect", impatient)
+        holder = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            holder.execute(
+                "INSERT INTO timeline_rollups (project_key, period, level, fingerprint, status, "
+                "leaf_count, prompt_version, built_at) VALUES ('p', '2026-W01', 2, 'f', 'ok', 2, 't1', '')")
+            holder.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                vault_index.ensure_index(str(tmp_vault), ["claude-sessions"], db_path=db_path)
+            holder.execute("ROLLBACK")
+        finally:
+            holder.close()
+        # A new connection: the holder would still see a deleted file.
+        conn = vault_index.connect_read_only(db_path)
+        try:
+            rows = conn.execute("SELECT period FROM timeline_rollups").fetchall()
+        finally:
+            conn.close()
+        assert [row[0] for row in rows] == ["2026-W01"]
+
 
 # ---------------------------------------------------------------------------
 # Additional edge case tests (from review)

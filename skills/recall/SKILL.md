@@ -146,7 +146,7 @@ Update task #1 to completed. Update task #2 subject to `Summarize N unsummarized
 
 #### Path A: N=0 (no unsummarized notes)
 
-Update task #2 subject to `No unsummarized notes found` and set to `completed`. Skip to Step 3.
+Update task #2 subject to `No unsummarized notes found` and set to `completed`. Skip to Step 2c.
 
 #### Path B: N>=1 (parallel Haiku pipelines with sub-agent fallback)
 
@@ -287,6 +287,50 @@ Mark task #2 as completed. Report results:
 - How many permanently failed (notes where both Phase 1 Haiku AND Phase 2 sub-agent fallback failed or were skipped — these stay unsummarized for next `/recall`)
 
 For failed notes: "Note `<basename>` could not be summarized. It will be retried on the next `/recall`."
+
+### Step 2c — Timeline rollups
+
+Run this step after Path A and after Path B. It writes the Timeline's missing day and week lines to the index's cache table and changes no vault note. Run it as one Bash call with a timeout of 300000 ms, because a build can take up to 4 minutes:
+
+```bash
+cd '<REPO_ROOT>'
+python3 -c '
+import sys, os
+import glob, json, os, re, sys
+def _ob_hooks():
+    try:
+        for _m in json.load(open(os.path.expanduser("~/.claude/plugins/known_marketplaces.json"))).values():
+            _s = _m.get("source") if isinstance(_m, dict) else None
+            if not (isinstance(_s, dict) and _s.get("source") == "directory"):
+                continue
+            _i = _m.get("installLocation") if isinstance(_m, dict) else None
+            if not (isinstance(_i, str) and os.path.isabs(_i)):
+                continue
+            _h = os.path.join(_i, "hooks")
+            if os.path.isfile(os.path.join(_h, "obsidian_utils.py")):
+                return _h
+    except Exception:
+        pass
+    _c = [_d for _d in glob.glob(os.path.expanduser("~/.claude/plugins/cache/*/obsidian-brain/*/hooks")) if re.fullmatch("[0-9]+([.][0-9]+)*", _d.split("/")[-2])]
+    return max(_c, key=lambda _p: ([int(_n) for _n in _p.split("/")[-2].split(".")], _p), default="hooks")
+sys.path.insert(0, _ob_hooks())
+from timeline_cli import main
+sys.exit(main(["build", "--", sys.argv[1]]))
+' "$PROJECT"
+```
+
+It prints one JSON line. Emit exactly one status line, from the first row that fits:
+
+| Result | Status line |
+|---|---|
+| Non-zero exit | `Step 2c: timeline rollups failed (<last line of stderr>)` |
+| `skipped_reason` is `batch_wait` | `Step 2c: P rollup(s) waiting for a batch`, where P is `pending` |
+| any other `skipped_reason` | `Step 2c: skipped (<skipped_reason>)` |
+| `needed` is 0 | `Step 2c: no rollups needed` |
+| `failed` is not 0 or `deferred` is not empty | `Step 2c: timeline rollups: built B of N in C call(s), F failed, D deferred (<reasons>)`, where B, N, C and F are `built`, `needed`, `calls` and `failed`, D is the sum of `deferred` and `<reasons>` lists the keys of `reasons` and `deferred` |
+| otherwise | `Step 2c: timeline rollups: built B of N in C call(s)`, from `built`, `needed` and `calls` |
+
+Then go to Step 3 whatever the result. Do not retry, and do not summarize the periods yourself: the Timeline marks a missing line "rollup pending", and a later `/recall` may build it.
 
 ### Step 3 — Build context brief (Python)
 

@@ -1,3 +1,4 @@
+import json
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -125,3 +126,88 @@ def test_timeline_reads_config_without_cache_or_chmod(tmp_path, fixture_index, m
     config.write_text('{"timeline_enabled": true}', encoding="utf-8")
     assert "6 sessions" in timeline.render(db, "test", today=date(2026, 12, 1))
     assert config.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.fixture
+def buildable(fixture_index, tmp_path, monkeypatch):
+    notes, db = fixture_index
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(obsidian_utils.WORKER_ENV_VAR, raising=False)
+    config = {
+        "vault_path": str(notes.parent), "timeline_enabled": True, "timeline_lines": 40,
+        "timeline_max_calls": 8,
+    }
+    monkeypatch.setattr(timeline, "load_config", lambda **kwargs: config)
+    monkeypatch.setattr(timeline, "_run_llm", lambda *args: (
+        '[{"period": "2026-12-01", "line": "Built."}]', None))
+    return config, db
+
+
+BUILD = ["build", "test", "--today", "2026-12-10", "--budget", "1"]
+
+
+def test_build_and_forget_exit_zero(buildable, capsys):
+    config, db = buildable
+    assert timeline_cli.main(BUILD) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert json.loads(out)["built"] == 1
+    assert timeline_cli.main(["forget", "test", "2026-12-01"]) == 0
+    assert capsys.readouterr().out == "Deleted 1 rollup(s).\n"
+    assert timeline_cli.main(["forget", "test", "2026-12-01"]) == 0
+    assert capsys.readouterr().out == "Deleted 0 rollup(s).\n"
+    config["timeline_enabled"] = False
+    assert timeline_cli.main(BUILD) == 0
+    assert json.loads(capsys.readouterr().out)["skipped_reason"] == "disabled"
+
+
+def test_build_passes_its_options_on(monkeypatch):
+    seen = []
+    monkeypatch.setattr(timeline, "build_rollups", lambda *args: seen.append(args) or {})
+    assert timeline_cli.main([*BUILD, "--max-calls", "2", "--force"]) == 0
+    assert timeline_cli.main(["build", "--", "-odd-name"]) == 0
+    assert [args[1:] for args in seen] == [
+        ("test", date(2026, 12, 10), 1, 2, True), ("-odd-name", None, None, None, False)]
+
+
+def test_failed_model_call_still_exits_zero(buildable, monkeypatch, capsys):
+    monkeypatch.setattr(timeline, "_run_llm", lambda *args: (None, "haiku_timeout"))
+    assert timeline_cli.main(BUILD) == 0
+    assert json.loads(capsys.readouterr().out)["reasons"] == {"haiku_timeout": 1}
+
+
+def test_build_and_forget_exit_one(buildable, monkeypatch, capsys):
+    config, db = buildable
+    assert timeline_cli.main(BUILD) == 0
+    capsys.readouterr()
+    with timeline._project_lock("test") as locked:
+        assert locked
+        assert timeline_cli.main(["forget", "test", "2026-12-01"]) == 1
+    assert capsys.readouterr().err == "build in progress, try again\n"
+    assert "2026-12-01" in timeline.timeline_store.load_rows(db, "test")
+    config["vault_path"] = ""
+    assert timeline_cli.main(BUILD) == 1
+    assert "Timeline build failed: vault folder not found" in capsys.readouterr().err
+
+    def broken(*args, **kwargs):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(timeline.timeline_store, "load_rows", broken)
+    assert timeline_cli.main(["forget", "test", "2026-12-01"]) == 1
+    assert "Timeline forget failed: disk gone" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", [
+    ["build"], ["build", "p", "--max-calls", "0"], ["build", "p", "--budget", "x"],
+    ["build", "p", "--today", "2026-13-01"], ["forget", "p"], ["forget", "p", "../../x"],
+    ["forget", "p", "2026-13"],
+])
+def test_bad_build_and_forget_arguments_run_no_query(args, monkeypatch):
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("a connection was opened")
+
+    monkeypatch.setattr(timeline.vault_index, "connect_read_only", unexpected)
+    monkeypatch.setattr(timeline.vault_index, "_connect", unexpected)
+    with pytest.raises(SystemExit) as exc:
+        timeline_cli.main(args)
+    assert exc.value.code == 2
