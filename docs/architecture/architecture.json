@@ -529,7 +529,7 @@
           "files": [
             "hooks/timeline.py"
           ],
-          "purpose": "Builds the calendar tree, fits the cover to a budget, and renders session and rollup lines using read-only index data."
+          "purpose": "Builds the calendar tree, fits the cover to a budget, and renders session and rollup lines using read-only index data. build_rollups (#548) writes the day and week lines the view needs: it holds a per-project lock, syncs the index, waits for a batch, packs prompts by size, runs at most timeline_max_calls Haiku calls in parallel through _run_llm, and checks and scrubs each reply. A period that failed 3 times on one fingerprint is left alone. forget deletes a period's row and its ancestors'."
         },
         {
           "id": "timeline-store",
@@ -538,7 +538,7 @@
           "files": [
             "hooks/timeline_store.py"
           ],
-          "purpose": "Loads a project's cached Timeline rollups through the query-only SQLite connection."
+          "purpose": "The only code that names the timeline_rollups table. Loads a project's rows through the query-only connection, and saves, marks pending or deletes them in short BEGIN IMMEDIATE transactions (#548)."
         },
         {
           "id": "rebuild-index",
@@ -693,7 +693,7 @@
           "files": [
             "hooks/timeline_cli.py"
           ],
-          "purpose": "Shows the session Timeline and reports cache state. Exits 2 for bad arguments and 1 for operational errors."
+          "purpose": "Shows the session Timeline, reports cache state, builds pending day and week rollups (build, one JSON line) and deletes a bad one (forget). Exits 2 for bad arguments and 1 for operational errors, including forget while a build holds the lock."
         },
         {
           "id": "consolidate-cli",
@@ -1082,7 +1082,7 @@
           "files": [
             "skills/recall/SKILL.md"
           ],
-          "purpose": "RECALL. Read-only context resume: upgrades unsummarized notes (ThreadPool Haiku pipeline, per-note sub-agent fallback), presents a context brief, and appends a Recurring Themes section (top themes for the project by activation via recurring_themes_section, graceful no-op when absent). Step 3 prints the brief's ### Timeline block verbatim when present (#547), else paraphrases the ### Recent Session History table as before."
+          "purpose": "RECALL. Read-only context resume: upgrades unsummarized notes (ThreadPool Haiku pipeline, per-note sub-agent fallback), runs Step 2c to build the Timeline's pending day and week rollups (timeline_cli build, #548; skipped while timeline_enabled is false), presents a context brief, and appends a Recurring Themes section (top themes for the project by activation via recurring_themes_section, graceful no-op when absent). Step 3 prints the brief's ### Timeline block verbatim when present (#547), else paraphrases the ### Recent Session History table as before."
         },
         {
           "id": "sk-vault-ask",
@@ -2029,13 +2029,18 @@
     },
     {
       "id": "recall-timeline",
-      "name": "Recall Timeline inspection",
-      "description": "The Timeline CLI fits indexed sessions to a line budget and reads cached rollup rows.",
+      "name": "Recall Timeline build and inspection",
+      "description": "/recall Step 2c builds the pending day and week rollups in capped, batched Haiku calls. The Timeline CLI also shows the view, reports cache status and forgets a rollup.",
       "steps": [
+        {
+          "from": "sk-recall",
+          "to": "timeline-cli",
+          "label": "Step 2c: build, after Path A and Path B; one JSON result line, never blocks /recall (#548)"
+        },
         {
           "from": "timeline-cli",
           "to": "timeline",
-          "label": "Show timeline or report cache status"
+          "label": "build, show, status or forget"
         },
         {
           "from": "timeline",
@@ -2045,12 +2050,22 @@
         {
           "from": "timeline",
           "to": "timeline-store",
-          "label": "Load cached project rollups"
+          "label": "Load cached rollups; a build saves, marks pending or deletes rows, and forget deletes them"
         },
         {
           "from": "timeline-store",
           "to": "db-index",
-          "label": "Query timeline_rollups through a read-only connection"
+          "label": "Read timeline_rollups read-only; write it in short BEGIN IMMEDIATE transactions, none open during a model call"
+        },
+        {
+          "from": "timeline",
+          "to": "summarizer",
+          "label": "_run_llm: claude -p with summarizer_argv, one try of 90 s, several periods per call"
+        },
+        {
+          "from": "timeline",
+          "to": "telemetry-log",
+          "label": "One Timeline line per build that got past the skip checks"
         }
       ]
     },

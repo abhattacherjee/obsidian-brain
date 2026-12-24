@@ -39,7 +39,7 @@ python3 hooks/obsidian_context_snapshot.py
 - `hooks/obsidian_session_hint.py` — SessionStart: injects last-session context hint for the current project.
 - `hooks/obsidian_context_snapshot.py` — PreCompact: saves context snapshot before compression.
 - `hooks/retro_rollup.py` — retro lessons CLI (`update`, `rebuild`, `refresh-tracking`, `report`, `backfill`, `match`). It uses `hooks/lessons_corpus.py` (items, TF-IDF candidates), `hooks/lessons_verify.py` (Haiku verifier, SQLite verdict cache), `hooks/lessons_group.py` (star lessons, ids, tracking, buckets), `hooks/lessons_match.py` (issue, memory and rule documents, TF-IDF ranking and the Haiku gate that match an untracked lesson to existing tracking, #473) and `hooks/lessons_notes.py` (lesson notes, report). State lives in `~/.claude/obsidian-brain/` (`lessons-state.json`, `lessons-verdicts.db`); `retired.json` (merged and split lesson ids) sits beside the lesson notes in `<insights_folder>/lessons/`.
-- `hooks/timeline.py` — Builds and renders the read-only session timeline. `hooks/timeline_store.py` reads cached rollups, and `hooks/timeline_cli.py` provides `show` and `status`.
+- `hooks/timeline.py` — Builds and renders the session timeline, and writes its day and week rollups (`build_rollups`; `_run_llm` is the only place it starts `claude -p`). `hooks/timeline_store.py` holds all SQL on the rollup table, and `hooks/timeline_cli.py` provides `show`, `status`, `build` and `forget`.
 - `templates/` — Markdown templates for each note type (session, insight, decision, error-fix, snapshot, imported-session).
 - `dashboards/` — Dataview query templates installed to the user's vault.
 
@@ -47,7 +47,7 @@ python3 hooks/obsidian_context_snapshot.py
 
 Sessions are logged with a **write-first pattern**: the raw note (with conversation excerpts, tool usage, metadata) is always saved to the vault immediately. AI summarization is deferred entirely: notes are written in raw form and upgraded by `/recall` on demand.
 
-Structured outcome telemetry is appended to `~/.claude/obsidian-brain-hook.log` for every SessionEnd exit path (success, all skip reasons, write failure, exception) and every SessionStart bootstrap event; `retro_rollup.py` also appends one `LessonsRollup` line per `update`, `rebuild`, `match` and `refresh-tracking` run. The log uses one line per event with grep-friendly `key=value` fields, rotates at 100 KB to `obsidian-brain-hook.log.1`, and is the primary diagnostic surface for sessions that did not produce a vault note. Inspect with `awk '/SessionEnd/ {print $5}' ~/.claude/obsidian-brain-hook.log | sort | uniq -c` for a SessionEnd outcome distribution.
+Structured outcome telemetry is appended to `~/.claude/obsidian-brain-hook.log` for every SessionEnd exit path (success, all skip reasons, write failure, exception) and every SessionStart bootstrap event; `retro_rollup.py` also appends one `LessonsRollup` line per `update`, `rebuild`, `match` and `refresh-tracking` run, and each Timeline build appends one `Timeline` line. The log uses one line per event with grep-friendly `key=value` fields, rotates at 100 KB to `obsidian-brain-hook.log.1`, and is the primary diagnostic surface for sessions that did not produce a vault note. Inspect with `awk '/SessionEnd/ {print $5}' ~/.claude/obsidian-brain-hook.log | sort | uniq -c` for a SessionEnd outcome distribution.
 
 ### Configuration
 

@@ -49,7 +49,7 @@ SHELL_BLOCK_COUNTS = {
     "link": 6,
     "memory-consolidate": 6,
     "obsidian-setup": 15,
-    "recall": 8,
+    "recall": 9,
     "retro": 13,
     "standup": 20,
     "vault-ask": 9,

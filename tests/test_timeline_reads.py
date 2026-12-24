@@ -12,13 +12,16 @@ import timeline_store
 import vault_index
 
 
-def _violations(events):
-    writes = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
+WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
+
+
+def _violations(events, *, may_write=False):
+    """Reads and writes the timeline must not make; only a build and forget may write."""
     return [
         (op, table, column)
         for op, table, column, syncing in events
         if not syncing and (
-            op in writes or (
+            (op in WRITES and not (may_write and table == "timeline_rollups")) or (
                 op == sqlite3.SQLITE_READ and table != "timeline_rollups"
                 and not (table == "notes" and column in vault_index.TIMELINE_COLUMNS)
             )
@@ -81,6 +84,23 @@ def test_timeline_does_not_read_activation_or_write(tmp_path, monkeypatch):
     with closing(original_ro(db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM access_log").fetchone() == (0,)
 
+    config = {
+        "vault_path": str(tmp_path), "sessions_folder": "sessions", "timeline_enabled": True,
+        "timeline_lines": 1, "timeline_max_calls": 8,
+    }
+    monkeypatch.setattr(timeline, "load_config", lambda **kwargs: config)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(timeline, "_run_llm", lambda *args: (
+        '[{"period": "2026-12-01", "line": "Built.", "cite": ["s1"]}]', None))
+    for run, expected in [
+        (lambda: timeline_cli.run_build("test", today=date(2026, 12, 10), db_path=db), '"built": 1'),
+        (lambda: str(timeline_cli.run_forget("test", "2026-12-01", db_path=db)), "1"),
+    ]:
+        events.clear()
+        assert expected in run()
+        assert any(op in WRITES and table == "timeline_rollups" for op, table, _, _ in events)
+        assert not _violations(events, may_write=True)
+
 
 @pytest.mark.parametrize("op,table,column", [
     (sqlite3.SQLITE_READ, "notes", "importance"),
@@ -89,6 +109,16 @@ def test_timeline_does_not_read_activation_or_write(tmp_path, monkeypatch):
 ])
 def test_runtime_guard_detects_disallowed_access(op, table, column):
     assert _violations([(op, table, column, False)]) == [(op, table, column)]
+
+
+@pytest.mark.parametrize("op,table,column", [
+    (sqlite3.SQLITE_READ, "access_log", "id"),
+    (sqlite3.SQLITE_UPDATE, "notes", "status"),
+    (sqlite3.SQLITE_INSERT, "access_log", None),
+])
+def test_a_build_may_write_only_the_rollup_table(op, table, column):
+    allowed = (sqlite3.SQLITE_UPDATE, "timeline_rollups", "line", False)
+    assert _violations([allowed, (op, table, column, False)], may_write=True) == [(op, table, column)]
 
 
 def test_the_timeline_and_store_use_patchable_connection_factories():
