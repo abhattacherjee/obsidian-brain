@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Timeline core groups past sessions into calendar periods, fits them to a line budget, and reads cached summaries without a model call (#546). Set `timeline_enabled` to use `timeline_cli.py show` or `status`. The `timeline_lines` default is 40. The `timeline_max_calls` setting defaults to 8 for future rollup generation. A default `/vault-reindex` preserves cached rollups for projects with indexed sessions.
+- `/recall` can show the Timeline in place of the "Recent Session History" table (#547). With `timeline_enabled` set and 6 or more sessions, the context brief ends with a `### Timeline` block, which `/recall` prints verbatim. Snapshot rows of the 5 newest sessions sit under their session lines and do not count against `timeline_lines`. Otherwise the table appears exactly as before, and it also appears if the Timeline fails. The setting is still off by default.
 
 ### Fixed
 - The backup SIGTERM test no longer leaves a fake python running when it fails (#572). The fake child now exits on its own after 30 seconds. The test also kills the wrapper's process group in a `finally`. Before, one leftover from a failed run looped for almost 9 days.
