@@ -125,6 +125,9 @@ def seed_ok_row(project):
 
 
 def sync(project):
+    """Index every note again, even one rewritten within the file system's clock tick."""
+    if Path(project.db).exists():
+        project.update("UPDATE notes SET mtime = -1")
     vault_index.ensure_index(str(project.vault), ["claude-sessions"], db_path=project.db)
 
 
