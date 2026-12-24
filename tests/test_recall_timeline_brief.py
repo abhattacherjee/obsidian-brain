@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import sqlite3
 import sys
 from contextlib import closing
@@ -59,6 +58,11 @@ def _vault(root, count=6, project="demo"):
     _snapshots(sessions, "s4", "2026-04-04", project, [
         ("090000", "Checked the earlier branch state."),
     ])
+    # The oldest session sits outside the five newest, so it must print no row.
+    if count == 6:
+        _snapshots(sessions, "s1", "2026-04-01", project, [
+            ("070000", "Oldest session checkpoint."),
+        ])
     # The fifth-newest session, the last one the brief lists, has one too.
     _snapshots(sessions, "s2", "2026-04-02", project, [
         ("080000", "Noted the oldest listed session state."),
@@ -177,24 +181,40 @@ def _raise_render(*args, **kwargs):
     raise RuntimeError("forced render failure")
 
 
-def _timeline_lines(output):
-    section = _section(output)
-    assert "### Timeline" in section
-    assert "### Recent Session History" not in section
-    assert [line for line in section.splitlines() if line.startswith("### ")][-1].startswith(
-        "### Timeline"
-    )
-    return section.split("### Timeline", 1)[1].splitlines()
+def _timeline_block(output):
+    return _section(output)[_section(output).index("### Timeline"):]
+
+
+# Written by hand from the fixture and the format rules in hooks/timeline.py.
+TIMELINE_6 = """### Timeline — 6 sessions, 2026-04-01 → 2026-04-06
+- 2026-04-01 — Completed session 1. [[2026-04-01-demo-s1]]
+- 2026-04-02 — Completed session 2. [[2026-04-02-demo-s2]]
+  - ↳ 08:00:00 Noted the oldest listed session state.
+- 2026-04-03 — Completed session 3. [[2026-04-03-demo-s3]]
+- 2026-04-04 — Completed session 4. [[2026-04-04-demo-s4]]
+  - ↳ 09:00:00 Checked the earlier branch state.
+- 2026-04-05 — Completed session 5. [[2026-04-05-demo-s5]]
+- 2026-04-06 — Completed session 6. [[2026-04-06-demo-s6]]
+  - ↳ 10:00:00 Recorded the initial checkpoint.
+  - ↳ 12:00:00 Reviewed the implementation and recorded a detailed checkpoint with enough text 
+  - ↳ 15:00:00 Verified the final checkpoint.
+
+"""
+
+# Six sessions fit in six lines, so the budget-6 block equals TIMELINE_6.
+TIMELINE_12_BUDGET_4 = """### Timeline — 12 sessions, 2026-04-01 → 2026-04-12
+- 2026-W14 (Mar 30–Apr 5) · 5 sessions — Completed session 5. (+4 more, rollup pending)
+- 2026-W15 (Apr 6–12) · 7 sessions — Completed session 12. (+6 more, rollup pending)
+_2 rollups pending._
+
+"""
 
 
 def test_timeline_replaces_table(tmp_path, monkeypatch):
     _enable(tmp_path, monkeypatch)
-    lines = _timeline_lines(_brief(_vault(tmp_path / "vault")))
-    assert 0 < sum(line.startswith("- ") for line in lines) <= 40
-    # Every session has its own line: one link per session, not just one line.
-    block = "\n".join(lines)
-    for i in range(1, 7):
-        assert f"[[2026-04-0{i}-demo-s{i}]]" in block
+    output = _brief(_vault(tmp_path / "vault"))
+    head = BASELINE_6.split("### Recent Session History")[0]
+    assert _section(output) == head + TIMELINE_6
 
 
 def test_table_unchanged_with_five_sessions(tmp_path, monkeypatch):
@@ -275,40 +295,9 @@ def test_manifest_same_in_all_cases(tmp_path, monkeypatch):
     assert _session_manifest(brief(six, "raising-six.db")) == disabled_six
 
 
-def test_snapshot_rows_nested_under_session_line(tmp_path, monkeypatch):
-    _enable(tmp_path, monkeypatch)
-    lines = _timeline_lines(_brief(_vault(tmp_path / "vault")))
-    newest = next(
-        i for i, line in enumerate(lines)
-        if line.startswith("- 2026-04-06 — ") and line.endswith("[[2026-04-06-demo-s6]]")
-    )
-    # The trailing space in the middle row is part of the original 80-character cut.
-    assert lines[newest + 1:newest + 4] == [
-        "  - ↳ 10:00:00 Recorded the initial checkpoint.",
-        "  - ↳ 12:00:00 Reviewed the implementation and recorded a detailed checkpoint with enough text ",
-        "  - ↳ 15:00:00 Verified the final checkpoint.",
-    ]
-    # The third-newest session keeps its one snapshot directly under its own line.
-    third = next(
-        i for i, line in enumerate(lines)
-        if line.startswith("- 2026-04-04 — ") and line.endswith("[[2026-04-04-demo-s4]]")
-    )
-    assert lines[third + 1] == "  - ↳ 09:00:00 Checked the earlier branch state."
-    assert not lines[third + 2].startswith("  - ↳ ")
-    # The fifth-newest session keeps its snapshot directly under its own line.
-    fifth = next(
-        i for i, line in enumerate(lines)
-        if line.startswith("- 2026-04-02 — ") and line.endswith("[[2026-04-02-demo-s2]]")
-    )
-    assert lines[fifth + 1] == "  - ↳ 08:00:00 Noted the oldest listed session state."
-    assert sum(line.startswith("  - ↳ ") for line in lines) == 5
-
-
 def test_snapshot_rows_outside_budget(tmp_path, monkeypatch):
     _enable(tmp_path, monkeypatch, lines=6)
-    lines = _timeline_lines(_brief(_vault(tmp_path / "vault")))
-    assert sum(line.startswith("- ") for line in lines) == 6
-    assert sum(line.startswith("  - ↳ ") for line in lines) == 5
+    assert _timeline_block(_brief(_vault(tmp_path / "vault"))) == TIMELINE_6
 
 
 def _vault_twelve(root, project="demo"):
@@ -330,40 +319,13 @@ def _vault_twelve(root, project="demo"):
     return root
 
 
-def _covers_day(line, day):
-    """True when a top-level line is the session on, or a range covering, 2026-04-<day>."""
-    if line.startswith(f"- 2026-04-{day:02d} — "):
-        return True
-    ranged = re.search(r"\(Apr (\d+)[–-](\d+)\)", line)
-    return bool(ranged) and int(ranged.group(1)) <= day <= int(ranged.group(2))
-
-
 def test_budget_groups_sessions(tmp_path, monkeypatch):
-    _enable(tmp_path, monkeypatch, lines=4)
-    lines = _timeline_lines(_brief(_vault_twelve(tmp_path / "vault")))
-    top = [line for line in lines if line.startswith("- ")]
-    assert 0 < len(top) <= 4
-    assert any(" sessions — " in line for line in top)
-    # The lines account for all 12 sessions, and the newest period is shown.
-    total = 0
-    for line in top:
-        grouped = re.search(r" · (\d+) sessions — ", line)
-        total += int(grouped.group(1)) if grouped else 1
-    assert total == 12
-    assert any(_covers_day(line, 12) for line in top)
-
-
-def test_grouped_session_snapshots_not_printed(tmp_path, monkeypatch):
     # Spec 8.1: snapshot rows print only under a session's own line. At
-    # budget 4 the 12 sessions fall into week groups, so the newest session
-    # (2026-04-12, 3 snapshots) sits inside a grouped line.
+    # budget 4 the newest session (2026-04-12, 3 snapshots) sits inside a
+    # grouped line, so no snapshot row prints.
     _enable(tmp_path, monkeypatch, lines=4)
     output = _brief(_vault_twelve(tmp_path / "vault"))
-    lines = _timeline_lines(output)
-    assert not any(line.endswith("[[2026-04-12-demo-s12]]") for line in lines)
-    assert not any(line.startswith("  - ↳ ") for line in lines)
-    top = [line for line in lines if line.startswith("- ")]
-    assert any(_covers_day(line, 12) for line in top)
+    assert _timeline_block(output) == TIMELINE_12_BUDGET_4
     assert "snapshot_count: 3" in _session_manifest(output)
 
 

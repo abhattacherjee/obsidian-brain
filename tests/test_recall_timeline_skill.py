@@ -17,31 +17,32 @@ def test_step3_names_both_headings():
     assert "### Recent Session History" in STEP3
 
 
-def _step3_line(heading):
-    (line,) = [l for l in STEP3.splitlines() if l.startswith("- ") and heading in l]
-    return line
+TIMELINE_BULLET = (
+    '- If the brief contains `### Timeline`, print that section verbatim, including snapshot rows. Do not paraphrase or change the order.'
+)
+TABLE_BULLET = (
+    "- If the brief contains `### Recent Session History` instead, paraphrase each session's Title column into a concise one-line summary (under ~80 characters) that captures the key accomplishment. Keep all other columns (date, duration, branch) verbatim. A Date cell like `2026-09-07 (spans 2026-09-07 to 2026-09-10)` marks a multi-day session whose summary covers the whole span (#358): keep the span text, and do not describe that row's work as done only on its start date."
+)
+SNAPSHOT_SENTENCE = (
+    'Display the `snapshot:` lines from LOAD_MANIFEST as bullet points under the most-recent session in the "Loaded into this conversation" output.'
+)
+FEWER_THAN_SIX_BULLET = '- **Fewer than 6 sessions:** the history table is shown, not the timeline.'
 
 
-def test_step3_timeline_is_verbatim():
-    line = _step3_line("`### Timeline`")
-    lowered = line.lower()
-    assert "print that section verbatim" in lowered
-    assert "not print" not in lowered
-    assert "never print" not in lowered
-    before = lowered.split("print that section verbatim", 1)[0].split()[-3:]
-    assert not {"not", "never"} & set(before)
+def test_step3_timeline_bullet_exact():
+    assert TIMELINE_BULLET in STEP3.splitlines()
 
 
-def test_step3_table_is_paraphrased():
-    line = _step3_line("`### Recent Session History`").lower()
-    assert "paraphrase each session's title column" in line
-    assert "do not paraphrase" not in line
+def test_step3_table_bullet_exact():
+    assert TABLE_BULLET in STEP3.splitlines()
+
+
+def test_step3_snapshot_sentence_exact():
+    assert SNAPSHOT_SENTENCE in STEP3.splitlines()
 
 
 def test_edge_case_fewer_than_six_sessions():
-    assert re.search(
-        r"Fewer than 6 sessions:\**.*history table is shown", EDGE_CASES
-    )
+    assert FEWER_THAN_SIX_BULLET in EDGE_CASES.splitlines()
 
 
 def test_description_mentions_timeline():
