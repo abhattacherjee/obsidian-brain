@@ -222,7 +222,7 @@ Stores auto-logged session notes and context snapshots. Every Claude Code sessio
 
 **What's in each note:** YAML frontmatter (date, project, branch, duration, tags), conversation excerpts (up to 40 turns), tool usage details (commands run, files edited), and either an AI-generated summary or raw data that gets upgraded later.
 
-**How it gets loaded:** When you run `/recall`, the skill reads the **2 most recent sessions** for the current project in detail (most recent in full, second most recent summary + open items only) and lists the **last 5 sessions** as a history table. Unsummarized notes are upgraded with AI summaries on the fly during `/recall`.
+**How it gets loaded:** When you run `/recall`, the skill reads the **2 most recent sessions** for the current project in detail (most recent in full, second most recent summary + open items only) and lists the **last 5 sessions** as a history table. With `timeline_enabled` set and 6 or more sessions, a **Timeline** of the whole history replaces that table: recent sessions get their own lines, and older ones are grouped into days, weeks, months and quarters to fit `timeline_lines` (default 40). Unsummarized notes are upgraded with AI summaries on the fly during `/recall`.
 
 **Automatic context hint:** The `SessionStart` hook reads the most recent session note and injects a one-line summary at the start of every new conversation, so you always have minimal continuity without running any command.
 

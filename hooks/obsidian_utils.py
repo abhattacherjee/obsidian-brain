@@ -5505,10 +5505,7 @@ def build_context_brief(
             row = _fresh_index_row(indexed, f)
             if row is not None:
                 row_project = row["project"] or ''
-                if row["type"] == 'claude-snapshot' or (
-                    row_project.lower() != project.lower()
-                    and slugify(row_project) != slugify(project)
-                ):
+                if row["type"] == 'claude-snapshot' or not same_project(row_project, project):
                     continue
             meta = read_note_metadata(str(f))
             if not meta:
@@ -5517,7 +5514,7 @@ def build_context_brief(
             if meta.get('type') == 'claude-snapshot':
                 continue
             fm_project = meta.get('project', '')
-            if fm_project.lower() != project.lower() and slugify(fm_project) != slugify(project):
+            if not same_project(fm_project, project):
                 continue
             session_files.append((f.name, str(f), meta))
 
@@ -5595,6 +5592,7 @@ def build_context_brief(
 
     # History table (last 5 sessions)
     history_rows: list[str] = []
+    snapshot_rows: dict[str, list[str]] = {}
     most_recent_snaps: list[dict] = []
     for i, (fname, fpath, meta) in enumerate(session_files[:5]):
         date = meta.get('date', '')
@@ -5647,6 +5645,7 @@ def build_context_brief(
                 history_rows.append(
                     f"|   | ↳ {hhmmss_pretty} |  |   {snap_title} | — |"
                 )
+                snapshot_rows.setdefault(Path(fname).stem, []).append(f"  - ↳ {hhmmss_pretty} {snap_title}")
 
     # --- 3. Load insights via vault index (layered ranking) ---
     insight_entries: list[tuple[str, str]] = []  # (title, key_point)
@@ -5674,6 +5673,7 @@ def build_context_brief(
     except ImportError:
         _use_vault_index = False
 
+    db_path = None
     if _use_vault_index:
         try:
             # Explicit list (not indexed_folders): this function receives the
@@ -5738,7 +5738,7 @@ def build_context_brief(
                 if not meta:
                     continue
                 fm_project = meta.get('project', '')
-                if fm_project.lower() != project.lower() and slugify(fm_project) != slugify(project):
+                if not same_project(fm_project, project):
                     continue
                 if normalize_status(meta.get('status')) == 'provisional':  # #455: as query_related_notes leaves them out
                     continue
@@ -5816,7 +5816,10 @@ def build_context_brief(
     brief_parts.append(f"\n### Curated Insights")
     brief_parts.append(insights_section)
 
-    if history_rows:
+    timeline_text = _timeline_section(db_path, project, snapshot_rows)
+    if timeline_text:
+        brief_parts.append("\n" + timeline_text)
+    elif history_rows:
         brief_parts.append("\n### Recent Session History")
         brief_parts.append("| # | Date | Duration | Title | Branch |")
         brief_parts.append("|---|------|----------|-------|--------|")
@@ -5967,6 +5970,17 @@ def build_context_brief(
     ]
 
     return "\n".join(output_parts)
+
+
+def _timeline_section(db_path, project, snapshot_rows) -> str:
+    """Return the Timeline markdown block, or '' if unavailable."""
+    if not db_path:
+        return ""
+    try:
+        import timeline
+        return timeline.render(db_path, project, snapshot_rows=snapshot_rows)
+    except Exception:
+        return ""
 
 
 def recurring_themes_section(db_path: str, project: str | None, top_n: int = 3) -> str:

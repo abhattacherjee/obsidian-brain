@@ -1,8 +1,8 @@
 ---
 name: recall
-description: "Pure read-only context resume — summarizes unsummarized notes and surfaces last-session context. Use `/check-items` to triage open items. Use when: (1) /recall command, (2) /recall <project-name>, (3) resuming work on a project and wanting prior context."
+description: "Pure read-only context resume — summarizes unsummarized notes and surfaces last-session context. The brief shows a Timeline of past sessions when enabled and there are at least 6 sessions. Use `/check-items` to triage open items. Use when: (1) /recall command, (2) /recall <project-name>, (3) resuming work on a project and wanting prior context."
 metadata:
-  version: 1.7.0
+  version: 1.8.0
 ---
 
 # Recall — Load Project Context from Obsidian Vault
@@ -337,9 +337,14 @@ If the command fails (non-zero exit code), print the error and stop — do not f
 
 > **Here's what I found from your Obsidian vault for `$PROJECT`:**
 
-Then output the `CONTEXT_BRIEF` section. For the session history table, paraphrase each session's Title column into a concise one-line summary (under ~80 characters) that captures the key accomplishment. Keep all other columns (date, duration, branch) verbatim. A Date cell like `2026-09-07 (spans 2026-09-07 to 2026-09-10)` marks a multi-day session whose summary covers the whole span (#358): keep the span text, and do not describe that row's work as done only on its start date.
+Then output the `CONTEXT_BRIEF` section.
 
-Snapshots appear in the brief as nested indented rows beneath their parent session (rows starting with `↳ HH:MM:SS`). Render them verbatim — do not paraphrase snapshot titles (they're already one-line summaries). Display the `snapshot:` lines from LOAD_MANIFEST as bullet points under the most-recent session in the "Loaded into this conversation" output.
+- If the brief contains `### Timeline`, print that section verbatim, including snapshot rows. Do not paraphrase or change the order.
+- If the brief contains `### Recent Session History` instead, paraphrase each session's Title column into a concise one-line summary (under ~80 characters) that captures the key accomplishment. Keep all other columns (date, duration, branch) verbatim. A Date cell like `2026-09-07 (spans 2026-09-07 to 2026-09-10)` marks a multi-day session whose summary covers the whole span (#358): keep the span text, and do not describe that row's work as done only on its start date.
+
+In the history table, snapshots appear as nested indented rows beneath their parent session (rows starting with `↳ HH:MM:SS`). Render them verbatim — do not paraphrase snapshot titles (they're already one-line summaries).
+
+Display the `snapshot:` lines from LOAD_MANIFEST as bullet points under the most-recent session in the "Loaded into this conversation" output.
 
 If unsummarized notes were upgraded in Step 2, also mention:
 
@@ -406,6 +411,7 @@ Mark task #3 (the renamed final task) as `completed` and end.
 - **No sessions found:** Tell the user no session history was found for this project. Suggest they start a session and it will be logged automatically.
 - **No insights found:** Omit the "Curated Insights" section. Mention: "No curated insights yet for this project."
 - **Provisional auto notes:** "Curated Insights" leaves out auto-captured notes with `status: provisional` (the ones capture selection did not promote, #455). They stay on disk; `/vault-search` still finds them.
-- **Very large vault (50+ sessions):** Only grep, never glob the entire folder. Limit reads to the most recent 5 sessions + all insights.
+- **Fewer than 6 sessions:** the history table is shown, not the timeline.
+- **Very large vault (50+ sessions):** Only grep, never glob the entire folder. The Timeline covers the whole session history using the index.
 - **Config exists but vault path is invalid:** Warn the user and suggest running `/obsidian-setup` again.
 - **Open items exist:** Do not attempt to check them off. Append the footer nudge pointing to `/check-items` instead.

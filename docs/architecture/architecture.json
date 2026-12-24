@@ -3,7 +3,7 @@
   "displayName": "Obsidian Brain",
   "version": "3.13.0",
   "tagline": "A Claude Code plugin that turns an Obsidian vault into a persistent brain across sessions — auto-logging, curated knowledge capture, snapshot-on-compact, and fast cross-project recall, all via direct filesystem writes.",
-  "lastUpdated": "2026-12-18",
+  "lastUpdated": "2026-12-24",
   "repository": "https://github.com/abhattacherjee/obsidian-brain",
   "defaultBranch": "main",
   "techStack": {
@@ -330,7 +330,7 @@
           "files": [
             "hooks/obsidian_utils.py"
           ],
-          "purpose": "Builds the /recall context brief entirely in Python (no sub-agent): reads session/insight files directly, composes the brief + load-manifest, appends each session's indented snapshot rows via fetch_snapshot_summaries() — which since #70 discovers DATE-AGNOSTICALLY (the `date` argument is retained for the four-positional-arg calls in skills/vault-search and skills/vault-ask but no longer filters) so a PreCompact snapshot written before midnight is still found under the next day's session note, and reads it from find_snapshots_for_session(use_index=True), a process-lifetime memo of session_id → snapshot stems keyed by resolved sessions folder and invalidated on that folder's mtime, so an M-row history table costs ONE frontmatter scan instead of M; the memo is opt-in precisely so the SessionEnd write path, which creates a snapshot and then reads the list back, keeps the uncached scan, then runs open-item detection via open_item_dedup.collect_open_items(). Cross-references each open item's own source-session date against every OTHER scanned session's '## Summary' text: for every candidate session STRICTLY NEWER than the item's source (never same-date, never the item's own note), match_items_against_evidence() checks for a completion match; the highest-confidence strictly-newer hit is kept, tagged with contradicted_by (date) and contradicted_by_title, so /recall Step 4 renders a one-line 'looks done per session <date>' nudge instead of silently re-listing the item as still open (#264 Task 3, Fix B). The session-table scan skips the metadata read for a note the index proves is a snapshot or belongs to another project (indexed, mtime unchanged, under the character cap), and runs inside cache_deferred() (#447). Related insights come from query_related_notes, which leaves provisional auto notes (#455) out of all three layers; the file-scan fallback skips them too. query_related_notes keeps at most 1 claude-retro (#458, related_select.select_related); the file-scan fallback applies the same rule to its date-ordered list, even when vault_index cannot be imported."
+          "purpose": "Builds the /recall context brief entirely in Python (no sub-agent): reads session/insight files directly, composes the brief + load-manifest, appends each session's indented snapshot rows via fetch_snapshot_summaries() — which since #70 discovers DATE-AGNOSTICALLY (the `date` argument is retained for the four-positional-arg calls in skills/vault-search and skills/vault-ask but no longer filters) so a PreCompact snapshot written before midnight is still found under the next day's session note, and reads it from find_snapshots_for_session(use_index=True), a process-lifetime memo of session_id → snapshot stems keyed by resolved sessions folder and invalidated on that folder's mtime, so an M-row history table costs ONE frontmatter scan instead of M; the memo is opt-in precisely so the SessionEnd write path, which creates a snapshot and then reads the list back, keeps the uncached scan, then runs open-item detection via open_item_dedup.collect_open_items(). Cross-references each open item's own source-session date against every OTHER scanned session's '## Summary' text: for every candidate session STRICTLY NEWER than the item's source (never same-date, never the item's own note), match_items_against_evidence() checks for a completion match; the highest-confidence strictly-newer hit is kept, tagged with contradicted_by (date) and contradicted_by_title, so /recall Step 4 renders a one-line 'looks done per session <date>' nudge instead of silently re-listing the item as still open (#264 Task 3, Fix B). The session-table scan skips the metadata read for a note the index proves is a snapshot or belongs to another project (indexed, mtime unchanged, under the character cap), and runs inside cache_deferred() (#447). Related insights come from query_related_notes, which leaves provisional auto notes (#455) out of all three layers; the file-scan fallback skips them too. query_related_notes keeps at most 1 claude-retro (#458, related_select.select_related); the file-scan fallback applies the same rule to its date-ordered list, even when vault_index cannot be imported. When timeline.render returns text (timeline_enabled true, 6 or more indexed sessions), the brief ends with the ### Timeline block in place of the ### Recent Session History table (#547). The history loop still runs: it sets the manifest's snapshot lines and collects each of the 5 newest sessions' snapshot rows by basename, which the Timeline nests under that session's own line outside the line budget. _timeline_section() imports timeline lazily after ensure_index and returns '' on any error, so the table appears exactly as before when the Timeline is off, has fewer than 6 sessions, or fails. Project matching uses same_project()."
         },
         {
           "id": "retro-gate-sentinel",
@@ -1082,7 +1082,7 @@
           "files": [
             "skills/recall/SKILL.md"
           ],
-          "purpose": "RECALL. Read-only context resume: upgrades unsummarized notes (ThreadPool Haiku pipeline, per-note sub-agent fallback), presents a context brief, and appends a Recurring Themes section (top themes for the project by activation via recurring_themes_section, graceful no-op when absent)."
+          "purpose": "RECALL. Read-only context resume: upgrades unsummarized notes (ThreadPool Haiku pipeline, per-note sub-agent fallback), presents a context brief, and appends a Recurring Themes section (top themes for the project by activation via recurring_themes_section, graceful no-op when absent). Step 3 prints the brief's ### Timeline block verbatim when present (#547), else paraphrases the ### Recent Session History table as before."
         },
         {
           "id": "sk-vault-ask",
@@ -1779,6 +1779,11 @@
           "from": "build-context-brief",
           "to": "open-item-dedup",
           "label": "collect_open_items() then cross-reference against strictly-newer session summaries → contradicted_by/contradicted_by_title (#264 Task 3)"
+        },
+        {
+          "from": "build-context-brief",
+          "to": "timeline",
+          "label": "render(db_path, project, snapshot_rows) after ensure_index; non-empty text replaces the history table, '' keeps it (#547)"
         },
         {
           "from": "sk-recall",
