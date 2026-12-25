@@ -38,6 +38,11 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # has already resolved to an absolute path, and PROJECT_KEY below asks git with
 # an explicit `-C "$PROJECT_DIR"`.
 cd "$PROJECT_DIR" || exit 1
+# An idle checkout must leave the repository's shared token alone.
+if git diff --cached --quiet --ignore-submodules=none --; then
+    echo "⚠️  No staged files. Stage files first with 'git add'"
+    exit 1
+fi
 # Keyed on the repo's git common dir, NOT on this script's location.
 # `--git-common-dir` is the one path identical from a main worktree and from
 # every worktree linked to it, so it is what makes this agree with
@@ -82,6 +87,20 @@ if ! [[ "$PROJECT_HASH" =~ ^[0-9a-f]{8}$ ]]; then
     echo "   An earlier run's token may still be valid. Delete ${_TOKEN_DIR_GUESS:-~/.cache/claude/preflight}/harden-token-* and fix the toolchain." >&2
     exit 1
 fi
+# The token's old location, read by require-preflight.py v1.2.0 to v1.4.0
+# (#284). A Claude Code session in a linked worktree runs the MAIN checkout's
+# hook, so while that is still an old one it never sees the token below and
+# blocks every commit. _preflight_legacy_write then copies the token here too.
+# Every path that removes the main token removes this one, whether or not the
+# bridge is on: it only drops this user's own token for this repo (in sticky
+# /tmp, rm cannot remove anyone else's). _HARDEN_LEGACY_TOKEN_DIR is a test
+# seam that moves the write only: the old hook reads /tmp whatever is set
+# here, so the real /tmp copy is always removed too.
+LEGACY_TOKEN_DIR="${_HARDEN_LEGACY_TOKEN_DIR:-/tmp}"
+LEGACY_TOKEN_PATH="$LEGACY_TOKEN_DIR/.preflight-token-${PROJECT_HASH}"
+_preflight_legacy_rm() {
+    rm -f "/tmp/.preflight-token-${PROJECT_HASH}" "$LEGACY_TOKEN_PATH" 2>/dev/null || true
+}
 # The token directory, ${XDG_CACHE_HOME:-$HOME/.cache}/claude/preflight: made
 # here with mode 0700, then checked by the same Python block the hook uses
 # (a test keeps the two copies byte-identical), so the two sides cannot
@@ -160,6 +179,7 @@ if [ -z "$TOKEN_DIR" ]; then
             && [ ! -L "$_TOKEN_DIR_GUESS" ] && [ -O "$_TOKEN_DIR_GUESS" ]; then
         rm -f "$_TOKEN_DIR_GUESS/harden-token-${PROJECT_HASH}"
     fi
+    _preflight_legacy_rm
     echo "❌ PREFLIGHT ABORTED — no safe token directory (see the line above)." >&2
     echo "   Only a real directory owned by you with mode 0700 may hold the token." >&2
     exit 1
@@ -206,6 +226,7 @@ _preflight_token_cleanup() {
     # subshell that exits nonzero and whose failure the block handled.
     if [ "$_PREFLIGHT_TOKEN_OK" != 1 ] && [ "${BASH_SUBSHELL:-0}" = 0 ]; then
         rm -f "$TOKEN_FILE"
+        _preflight_legacy_rm
         if [ "$_rc" -ne 0 ] && [ "$_PREFLIGHT_REPORTED" != 1 ]; then
             echo "❌ PREFLIGHT ABORTED (exit $_rc) — no token written" >&2
         fi
@@ -293,6 +314,7 @@ _run_pytest() {
     fi
 }
 rm -f "$TOKEN_FILE"
+_preflight_legacy_rm
 trap _preflight_token_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -378,6 +400,128 @@ if ! TOKEN_WORKTREE=$(git rev-parse --show-toplevel 2>/dev/null) || [ -z "$TOKEN
     exit 1
 fi
 
+# Does a hook that may run for this commit read only the old /tmp token
+# (#284)? That is v1.2.0 to v1.4.0: both lines below, exact and whole, are in
+# every one of those releases and in no other. v1.1.0 and older hash a
+# different key, so a bridged token would not match them anyway. The hooks
+# checked are the main checkout's (a session started there runs it for every
+# worktree) and this checkout's. A missing, unreadable or non-regular hook
+# does not count; `-f` follows a symlink, as Claude Code would. Trailing
+# spaces, tabs and a CR (a CRLF hook still runs) are ignored on each line;
+# leading whitespace is not. Each check runs with pipefail off: a marker
+# block may turn it on, and `grep -q` stopping early would then fail on sed's
+# SIGPIPE and switch the bridge off for a hook that has the line.
+# The match runs in the C locale, so a hook with non-UTF-8 bytes is still read.
+_preflight_legacy_hook() {
+    local _main="" _hook
+    case "$PROJECT_KEY" in */.git) _main="${PROJECT_KEY%/.git}" ;; esac
+    for _hook in ${_main:+"$_main/.claude/hooks/require-preflight.py"} \
+            "$PROJECT_DIR/.claude/hooks/require-preflight.py"; do
+        if [ -f "$_hook" ] \
+                && (set +o pipefail; LC_ALL=C sed 's/[[:space:]]*$//' "$_hook" 2>/dev/null | grep -qxF -e '    return f"/tmp/.preflight-token-{project_hash}"') \
+                && (set +o pipefail; LC_ALL=C sed 's/[[:space:]]*$//' "$_hook" 2>/dev/null | grep -qxF -e '    project_key = _git_common_dir(project_dir) or os.path.realpath(project_dir)'); then
+            _LEGACY_HOOK="$_hook"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# When an old hook may run, copy the token just written to LEGACY_TOKEN_PATH
+# (#284). Only into a root-owned sticky directory, and only over nothing or a
+# regular file this user owns: a temp file in the same directory, then a
+# rename, which never follows a planted link and, in a sticky directory,
+# cannot replace another user's file. Any problem is one warning line and the
+# run still passes: the main token is already written, and an old hook that
+# cannot see it only blocks the commit, as it would without the bridge.
+# Always returns 0, so `set -e` never ends the run here.
+_preflight_legacy_write() {
+    local _why
+    _preflight_legacy_hook || return 0
+    if _why=$(python3 -E - "$TOKEN_FILE" "$LEGACY_TOKEN_DIR" "$LEGACY_TOKEN_PATH" 2>&1 <<'BRIDGE_PY'
+# --- BEGIN legacy token bridge v1 ---
+import os
+import stat
+import tempfile
+
+
+def _legacy_dir_problem(path):
+    """Why *path* may not hold the legacy token, or None when it may.
+
+    A directory (followed: /tmp is a link on macOS), owned by root, with the
+    sticky bit, so no other user can remove or replace this user's file.
+    """
+    st = os.stat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{path} is not a directory"
+    if st.st_uid != 0:
+        return f"{path} is not owned by root"
+    if not st.st_mode & stat.S_ISVTX:
+        return f"{path} is not sticky"
+    return None
+
+
+def _legacy_target_problem(path):
+    """Why the token may not be written at *path*, or None when it may:
+    nothing there, or a regular file this user owns (never followed)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return f"{path} is a symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{path} is not a regular file"
+    if st.st_uid != os.getuid():
+        return f"{path} is not owned by you"
+    return None
+
+
+def _legacy_write(src, directory, target):
+    """Copy *src* to *target* through a temp file in *directory*. Returns a
+    problem string when a check refuses, None on success; an OSError
+    propagates, with no temp file left behind."""
+    problem = _legacy_dir_problem(directory) or _legacy_target_problem(target)
+    if problem:
+        return problem
+    with open(src, "rb") as handle:
+        data = handle.read()
+    fd, tmp = tempfile.mkstemp(prefix=".harden-bridge.", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return None
+# --- END legacy token bridge v1 ---
+
+import sys
+
+src, directory, target = sys.argv[1:4]
+try:
+    problem = _legacy_write(src, directory, target)
+    if problem:
+        sys.exit(problem)
+except OSError as exc:
+    sys.exit(f"{target}: {exc.strerror}")
+BRIDGE_PY
+    ); then
+        echo "ℹ️  $_LEGACY_HOOK is an older require-preflight.py that reads"
+        echo "   $LEGACY_TOKEN_PATH, so the token was written there too (#284)."
+        echo "   Upgrade the preflight pair from the main checkout, not a worktree."
+    else
+        echo "⚠️  $_LEGACY_HOOK is an older require-preflight.py, but the token could not" >&2
+        echo "   be written where it reads: ${_why:-unknown error}" >&2
+        echo "   A commit it checks will be blocked. Commit from the main checkout." >&2
+    fi
+    return 0
+}
+
 # Write the token: a temp file in the same directory, then a rename, so the
 # hook never reads a half-written token. JSON comes from python, not a shell
 # heredoc, because the worktree path may hold a quote or a backslash.
@@ -415,12 +559,16 @@ except BaseException:
         pass
     raise
 PY
+    _preflight_legacy_write
 }
 
 # Auto-detect if tests are needed
 if [ "$AUTO_DETECT" = true ]; then
-    NON_DOC_FILES=$(echo "$STAGED_FILES" | grep -vE '\.(md|txt|json|yaml|yml)$|^docs/|^specs/|^\.claude/|^README|^LICENSE|^\.gitignore' || true)
-    if [ -z "$NON_DOC_FILES" ]; then
+    # Keep .claude paths in the full checks even when the extension is
+    # normally exempt. Git may quote a path that contains special characters.
+    if NON_DOC_FILES=$(printf '%s\n' "$STAGED_FILES" | awk '
+        /^"?[.]claude\// || !/\.(md|txt|json|yaml|yml)$|^docs\/|^specs\/|^README|^LICENSE|^\.gitignore/
+    ') && [ -z "$NON_DOC_FILES" ]; then
         echo "📄 Auto-detected: Documentation/config changes only"
         SKIP_TESTS=true
         SKIP_REASON="auto-detected docs/config only"
@@ -428,25 +576,6 @@ if [ "$AUTO_DETECT" = true ]; then
         echo "🔧 Auto-detected: Code changes present - running tests"
     fi
     echo ""
-fi
-
-# Handle skip tests mode
-if [ "$SKIP_TESTS" = true ]; then
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo "⏭️  SKIPPING TESTS"
-    echo "   Reason: $SKIP_REASON"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo ""
-
-    TIMESTAMP=$(date +%s)
-    STAGED_COUNT=$(echo "$STAGED_FILES" | wc -l | tr -d ' ')
-    _preflight_write_token "$TIMESTAMP" "$STAGED_COUNT" skipped "$SKIP_REASON"
-    _PREFLIGHT_TOKEN_OK=1
-
-    echo "✅ PREFLIGHT PASSED (tests skipped)"
-    echo "📝 You may now run: git commit -m \"your message\""
-    echo ""
-    exit 0
 fi
 
 # Track what we checked
@@ -514,6 +643,31 @@ else
             CHECKS_PASSED=false
         fi
     fi
+fi
+
+# Handle skip tests mode
+if [ "$SKIP_TESTS" = true ]; then
+    if [ "$CHECKS_PASSED" = false ]; then
+        echo "❌ PREFLIGHT FAILED - Fix errors before committing"
+        _PREFLIGHT_REPORTED=1
+        exit 1
+    fi
+
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "⏭️  SKIPPING TESTS"
+    echo "   Reason: $SKIP_REASON"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+
+    TIMESTAMP=$(date +%s)
+    STAGED_COUNT=$(echo "$STAGED_FILES" | wc -l | tr -d ' ')
+    _preflight_write_token "$TIMESTAMP" "$STAGED_COUNT" "${CHECKS_RUN}skipped" "$SKIP_REASON"
+    _PREFLIGHT_TOKEN_OK=1
+
+    echo "✅ PREFLIGHT PASSED (tests skipped)"
+    echo "📝 You may now run: git commit -m \"your message\""
+    echo ""
+    exit 0
 fi
 
 # ══════════════════════════════════════════════════════════════
