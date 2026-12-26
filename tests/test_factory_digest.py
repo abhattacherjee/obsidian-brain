@@ -21,6 +21,12 @@ def stamp(seconds=0):
     return (NOW + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
 
 
+def after_sweep(last_ok):
+    """The saved start after a sweep `last_ok` seconds after NOW: just past what it recorded."""
+    start = NOW + timedelta(seconds=last_ok - 3600, microseconds=1)
+    return start.isoformat().replace("+00:00", "Z")
+
+
 def lane(repo="brain", verdict="PROMOTE"):
     return dict(repo=repo, type="docs", next_move={"verdict": verdict})
 
@@ -174,7 +180,8 @@ def test_metrics_age(factory, sweep_age, lane_age, expected):
     assert lines == ([f"- metrics stale {expected}"] if expected else [])
 
 
-@pytest.mark.parametrize("sweep", [dict(status="error", last_ok=stamp()), dict(status="ok")])
+@pytest.mark.parametrize("sweep", [dict(status="error", last_ok=stamp()), dict(status="ok"),
+                                   dict(status="ok", last_ok=stamp(61))])
 def test_metrics_unknown(factory, sweep):
     factory.index["sweep"] = sweep
     factory.snapshot()
@@ -210,7 +217,7 @@ def test_first_write_with_failed_lanes(factory, monkeypatch, have_runs):
     factory.replies[factory.metrics] = 1
     assert factory.cli("write") == 0
     # Known up to 60 minutes before the sweep; otherwise the start this digest used.
-    expected = {"v": 1, "ts": stamp(-3600 if have_runs else -86400)}
+    expected = {"v": 1, "ts": after_sweep(0) if have_runs else stamp(-86400)}
     assert json.loads(factory.state.read_text()) == expected
 
     factory.replies[factory.metrics] = {"lanes": [lane()]}
@@ -291,14 +298,14 @@ def test_write_then_write_again(factory, monkeypatch, capsys):
     for path in (notes[0], factory.state):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     verdicts = {"brain/docs": "PROMOTE"}
-    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(-3600), verdicts=verdicts)
+    assert json.loads(factory.state.read_text()) == dict(v=1, ts=after_sweep(0), verdicts=verdicts)
     factory.replies[factory.metrics] = 1
     factory.sweep(7200)
     assert factory.cli("write", now=stamp(7200)) == 0
     second = notes[1].read_text()
     assert "- **Merged** since 2026-12-03 01:01 UTC: 1" in second
     assert "brain #2" in second and "brain #1" not in second
-    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(3600), verdicts=verdicts)
+    assert json.loads(factory.state.read_text()) == dict(v=1, ts=after_sweep(7200), verdicts=verdicts)
     assert [name for name, fields in factory.events if fields] == ["FactoryDigest"] * 2
 
 
@@ -328,7 +335,7 @@ def test_write_keeps_merge_window_when_runs_unavailable(factory, monkeypatch, ru
     assert factory.cli("write", now=stamp(7200)) == 0
     assert "- **Merged** since 2026-12-03 00:01 UTC: 1" in notes[1]
     assert "brain #1" in notes[1]
-    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(3600), verdicts=verdicts)
+    assert json.loads(factory.state.read_text()) == dict(v=1, ts=after_sweep(7200), verdicts=verdicts)
 
 
 @pytest.mark.parametrize("reason", ["disk full", "vault_path"])
@@ -394,7 +401,7 @@ def test_atomic_state_replace_failure(factory, tmp_path, monkeypatch, capsys):
     def fail_replace(source, destination):
         assert Path(source).parent == path.parent
         assert Path(destination) == path
-        assert json.loads(Path(source).read_text())["ts"] == stamp(3600)
+        assert json.loads(Path(source).read_text())["ts"] == after_sweep(7200)
         raise OSError("replace failed")
 
     factory.sweep(7200)
@@ -482,7 +489,8 @@ def test_stale_sweep_and_an_earlier_window(factory, capsys, minutes, known):
     None, "{", "[]", {}, {"sweep": None}, {"sweep": []}, {"sweep": "ok"},
     {"sweep": {"status": "ok"}}, {"sweep": {"status": "ok", "last_ok": 5}},
     {"sweep": {"status": "ok", "last_ok": "yesterday"}},
-    {"sweep": {"status": "unknown", "last_ok": stamp()}}])
+    {"sweep": {"status": "unknown", "last_ok": stamp()}},
+    {"sweep": {"status": "ok", "last_ok": "0001-01-01T00:00:00Z"}}])
 @pytest.mark.parametrize("count", [0, 2])
 def test_no_usable_sweep_time(factory, index, count):
     if isinstance(index, dict):
@@ -496,11 +504,16 @@ def test_no_usable_sweep_time(factory, index, count):
     assert len(lines) == 1 + count
 
 
-def test_old_index_still_dates_the_sweep(factory):
+@pytest.mark.parametrize("ts,warning", [
+    (stamp(-3600), "- index stale 1h 0m"), (None, "- index stale: invalid ts"),
+    (stamp(61), "- index stale: 1m in the future")])
+def test_old_index_still_dates_the_sweep(factory, ts, warning):
     factory.sweep(-3600)
+    factory.index["ts"] = ts
+    factory.snapshot()
     factory.runs()
     section = factory.render()
-    assert "- index stale 1h 0m" in section
+    assert warning in section.splitlines()
     assert merged_lines(section) == [SINCE + "0"]
 
 
@@ -516,31 +529,37 @@ def saved_start(factory):
     return json.loads(factory.state.read_text())["ts"]
 
 
-@pytest.mark.parametrize("have_state", [True, False])
-@pytest.mark.parametrize("early", [(), (merge(2, -70000),)])
-def test_digest_after_an_outage_covers_the_gap(factory, notes, have_state, early):
-    start = stamp(-86400)
+# Saved start, last good sweep, a merge recorded before the outage and one recorded only after it,
+# in seconds from NOW. With a saved start, both merges are older than the 24-hour default window.
+@pytest.mark.parametrize("have_state,start,outage,early,late", [
+    (True, -259200, -216000, -230000, -200000), (False, -86400, -AGE, -80000, -30000)])
+@pytest.mark.parametrize("has_early", [False, True])
+def test_digest_after_an_outage_covers_the_gap(factory, notes, have_state, start, outage, early,
+                                               late, has_early):
     if have_state:
-        factory.state.write_text(json.dumps({"v": 1, "ts": start}))
-    factory.sweep(-AGE, ts=0)
-    factory.runs(*early)
+        factory.state.write_text(json.dumps({"v": 1, "ts": stamp(start)}))
+    factory.sweep(outage, ts=0)
+    rows = [merge(2, early)] if has_early else []
+    factory.runs(*rows)
     assert factory.cli("write") == 0
-    assert merged_lines(notes[0])[0].startswith(SINCE + ("at least 1 (" if early else "unknown ("))
-    assert saved_start(factory) == start
+    header = merged_lines(notes[0])[0].partition(": ")[2]
+    assert header.startswith("at least 1 (" if has_early else "unknown (")
+    assert saved_start(factory) == stamp(start)
 
-    factory.runs(*early, merge(1, -30000))
+    factory.runs(*rows, merge(1, late))
     factory.sweep(43200)
     assert factory.cli("write", now=stamp(43200)) == 0
-    assert merged_lines(notes[1])[0].startswith(SINCE + str(1 + len(early)) + " (")
+    header = merged_lines(notes[1])[0].partition(": ")[2]
+    assert header.startswith(f"{1 + len(rows)} (")
     assert "brain #1 " in notes[1]
-    assert saved_start(factory) == stamp(39600)
+    assert saved_start(factory) == after_sweep(43200)
 
 
 def test_merge_held_back_on_a_normal_day_is_listed_once(factory, notes):
     factory.sweep(-1800, ts=0)
     factory.runs()
     assert factory.cli("write") == 0
-    assert saved_start(factory) == stamp(-5400)
+    assert saved_start(factory) == after_sweep(-1800)
     factory.runs(merge(1, -2400))
     for n in (1, 2):
         factory.sweep(43200 * n)
@@ -548,12 +567,41 @@ def test_merge_held_back_on_a_normal_day_is_listed_once(factory, notes):
     assert ["brain #1 " in note for note in notes] == [False, True, False]
 
 
-@pytest.mark.parametrize("saved,expected", [(-600, -600), (-7200, -3600), (60, -3600)])
+def test_merge_at_the_recorded_boundary_is_listed_once(factory, notes):
+    factory.sweep(0)
+    factory.runs(merge(1, -3600))
+    assert factory.cli("write") == 0
+    factory.sweep(43200)
+    assert factory.cli("write", now=stamp(43200)) == 0
+    assert ["brain #1 " in note for note in notes] == [True, False]
+
+
+def test_index_is_read_before_runs(factory, notes, monkeypatch):
+    """A sweep that ends between the two reads must not move the start past its merges."""
+    factory.sweep(-7200, ts=0)
+    factory.runs()
+    read_index = digest._read_index
+
+    def sweep_ends_after_the_index_read(path, now):
+        result = read_index(path, now)
+        with (factory.folder / "runs.jsonl").open("a") as handle:
+            handle.write(json.dumps(merge(1, -5000)) + "\n")
+        factory.sweep(0)
+        return result
+
+    monkeypatch.setattr(digest, "_read_index", sweep_ends_after_the_index_read)
+    assert factory.cli("write") == 0
+    assert "brain #1 " in notes[0]
+    assert saved_start(factory) == after_sweep(-7200)
+
+
+@pytest.mark.parametrize("saved,expected", [(-600, stamp(-600)), (-7200, after_sweep(0)),
+                                            (60, after_sweep(0))])
 def test_saved_start_only_moves_forward(factory, notes, saved, expected):
     """A saved start after now is not usable, so it falls back to the last day."""
     factory.state.write_text(json.dumps({"v": 1, "ts": stamp(saved)}))
     factory.sweep(0)
     factory.runs()
     assert factory.cli("write") == 0
-    assert saved_start(factory) == stamp(expected)
+    assert saved_start(factory) == expected
     assert (SINCE in notes[0]) == (saved > 0)

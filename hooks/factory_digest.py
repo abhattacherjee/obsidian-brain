@@ -15,7 +15,8 @@ import obsidian_utils
 INDEX_STALE_S = 360
 SKEW_S = 60
 SWEEP_STALE_S = 10800
-# The sweep records a merge only 60 minutes after it (MESSAGE_WINDOW in factory-metrics.py).
+# A hand-kept copy of MESSAGE_WINDOW in claude-code-config's factory-metrics.py; change both together.
+# The sweep records a merge once it is at least 60 minutes old.
 HOLD_BACK = timedelta(minutes=60)
 DEFAULT_METRICS = "~/.claude/factory/metrics/scripts/factory-metrics.py"
 BUCKETS = ("Running", "Stalled", "Waiting on you")
@@ -98,6 +99,10 @@ def _last_good_sweep(index, now):
         return None
     last_ok = _timestamp(sweep.get("last_ok"))
     if last_ok is None or (last_ok - now).total_seconds() > SKEW_S:
+        return None
+    try:
+        last_ok - HOLD_BACK
+    except OverflowError:  # too early to hold back from, so not a usable time
         return None
     return last_ok
 
@@ -372,7 +377,8 @@ def _write(args, now, runner):
     if not render_failed:
         # The next digest starts where the record is complete, not at now, or a merge that is
         # recorded later would be in no digest. An unknown count keeps this digest's start.
-        start = since if recorded_to is None else max(since, recorded_to)
+        # The window includes its start, and a merge made at recorded_to is already listed.
+        start = since if recorded_to is None else max(since, recorded_to + timedelta(microseconds=1))
         new_state = {"v": 1, "ts": start.isoformat().replace("+00:00", "Z")}
         if not isinstance(verdicts, dict):
             verdicts = previous.get("verdicts")
