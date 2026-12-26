@@ -50,6 +50,12 @@ class Factory:
     def snapshot(self):
         (self.folder / "index.json").write_text(json.dumps(self.index))
 
+    def sweep(self, last_ok, ts=None):
+        """Save an index whose last good sweep ended `last_ok` seconds after NOW."""
+        self.index.update(ts=stamp(last_ok if ts is None else ts),
+                          sweep=dict(status="ok", last_ok=stamp(last_ok)))
+        self.snapshot()
+
     def runs(self, *rows):
         (self.folder / "runs.jsonl").write_text("".join(
             (r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows))
@@ -99,6 +105,7 @@ def test_buckets(factory):
 
 
 def test_merges(factory, capsys):
+    factory.snapshot()
     factory.runs(merge(1, -60, "ALLOW", "act"), "{broken",
                  dict(merge(1, -60), written_at=stamp(-100)), merge(2, -59, "HOLD", "act"),
                  merge(3, -58, "ALLOW", "shadow"), merge(4, -57), merge(5, -61), merge(6, -10),
@@ -113,6 +120,7 @@ def test_merges(factory, capsys):
 
 
 def test_render_local_date_window(factory, monkeypatch, capsys):
+    factory.snapshot()
     factory.runs(dict(merge(1, 0), merged_at="2026-12-01T06:59:00Z"),
                  dict(merge(2, 0), merged_at="2026-12-02T06:59:00Z"),
                  dict(merge(3, 0), merged_at="2026-12-02T07:00:00Z"))
@@ -201,7 +209,8 @@ def test_first_write_with_failed_lanes(factory, monkeypatch, have_runs):
     monkeypatch.setattr(obsidian_utils, "write_vault_note", lambda *args: None)
     factory.replies[factory.metrics] = 1
     assert factory.cli("write") == 0
-    expected = {"v": 1, "ts": stamp()} if have_runs else {"v": 1}
+    # Known up to 60 minutes before the sweep; otherwise the start this digest used.
+    expected = {"v": 1, "ts": stamp(-3600 if have_runs else -86400)}
     assert json.loads(factory.state.read_text()) == expected
 
     factory.replies[factory.metrics] = {"lanes": [lane()]}
@@ -255,7 +264,7 @@ def test_empty_home_override(factory, tmp_path, capsys):
 
 def test_write_then_write_again(factory, monkeypatch, capsys):
     factory.snapshot()
-    factory.runs(merge(1, -30), merge(2, 30))
+    factory.runs(merge(1, -3601), merge(2, 30))
     notes = []
     vault_writer = obsidian_utils.write_vault_note
 
@@ -282,13 +291,14 @@ def test_write_then_write_again(factory, monkeypatch, capsys):
     for path in (notes[0], factory.state):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     verdicts = {"brain/docs": "PROMOTE"}
-    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(), verdicts=verdicts)
+    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(-3600), verdicts=verdicts)
     factory.replies[factory.metrics] = 1
-    assert factory.cli("write", now=stamp(60)) == 0
+    factory.sweep(7200)
+    assert factory.cli("write", now=stamp(7200)) == 0
     second = notes[1].read_text()
-    assert "- **Merged** since 2026-12-03 02:01 UTC: 1" in second
+    assert "- **Merged** since 2026-12-03 01:01 UTC: 1" in second
     assert "brain #2" in second and "brain #1" not in second
-    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(60), verdicts=verdicts)
+    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(3600), verdicts=verdicts)
     assert [name for name, fields in factory.events if fields] == ["FactoryDigest"] * 2
 
 
@@ -298,7 +308,7 @@ def test_write_keeps_merge_window_when_runs_unavailable(factory, monkeypatch, ru
     runs_path = factory.folder / "runs.jsonl"
     if runs_status == "unreadable":
         runs_path.mkdir()
-    previous_ts = stamp(-120)
+    previous_ts = stamp(-7200)
     factory.state.write_text(json.dumps({"v": 1, "ts": previous_ts,
                                          "verdicts": {"brain/docs": "WAIT"}}))
     notes = []
@@ -314,10 +324,11 @@ def test_write_keeps_merge_window_when_runs_unavailable(factory, monkeypatch, ru
     if runs_status == "unreadable":
         runs_path.rmdir()
     factory.runs(merge(1, -60))
-    assert factory.cli("write", now=stamp(60)) == 0
-    assert "- **Merged** since 2026-12-03 01:59 UTC: 1" in notes[1]
+    factory.sweep(7200)
+    assert factory.cli("write", now=stamp(7200)) == 0
+    assert "- **Merged** since 2026-12-03 00:01 UTC: 1" in notes[1]
     assert "brain #1" in notes[1]
-    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(60), verdicts=verdicts)
+    assert json.loads(factory.state.read_text()) == dict(v=1, ts=stamp(3600), verdicts=verdicts)
 
 
 @pytest.mark.parametrize("reason", ["disk full", "vault_path"])
@@ -383,11 +394,12 @@ def test_atomic_state_replace_failure(factory, tmp_path, monkeypatch, capsys):
     def fail_replace(source, destination):
         assert Path(source).parent == path.parent
         assert Path(destination) == path
-        assert json.loads(Path(source).read_text())["ts"] == stamp(60)
+        assert json.loads(Path(source).read_text())["ts"] == stamp(3600)
         raise OSError("replace failed")
 
+    factory.sweep(7200)
     monkeypatch.setattr(os, "replace", fail_replace)
-    assert factory.cli("write", "--state", str(path), now=stamp(60)) == 1
+    assert factory.cli("write", "--state", str(path), now=stamp(7200)) == 1
     assert "ERROR: replace failed" in capsys.readouterr().err
     assert path.read_bytes() == original
     assert list(path.parent.iterdir()) == [path]
@@ -417,3 +429,131 @@ def test_default_home_and_metrics_are_resolved_at_call_time(factory, monkeypatch
     factory.snapshot()
     assert "- **Lane verdicts:** first digest, 0 lanes recorded" in factory.render()
     assert factory.calls == [argv]
+
+
+AGE = 21 * 3600 + 46 * 60
+SINCE = "- **Merged** since 2026-12-02 02:01 UTC: "
+
+
+def merged_lines(section):
+    lines = section.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("- **Merged"))
+    end = next(i for i in range(start + 1, len(lines)) if not lines[i].startswith("  - "))
+    return lines[start:end]
+
+
+@pytest.mark.parametrize("rows,expected", [
+    ((), [SINCE + "unknown (last good sweep 21h 46m ago)"]),
+    ((merge(1, -80000, "ALLOW", "act"), merge(2, -79000)),
+     [SINCE + "at least 2 (1 by policy, 1 by you), last good sweep 21h 46m ago",
+      "  - brain #1 (org/brain#42), by policy", "  - brain #2 (org/brain#42), by you"])])
+def test_stale_sweep_never_prints_a_full_count(factory, rows, expected):
+    factory.sweep(-AGE, ts=0)
+    factory.runs(*rows)
+    section = factory.render()
+    assert merged_lines(section) == expected
+    assert "- metrics stale 21h 46m" in section
+
+
+@pytest.mark.parametrize("age,known", [(-60, True), (-61, False), (0, True), (10800, True), (10801, False)])
+@pytest.mark.parametrize("count", [0, 2])
+def test_sweep_age_limits(factory, age, known, count):
+    factory.sweep(-age, ts=0)
+    factory.runs(*(merge(n, -20000 - n) for n in range(count)))
+    header = merged_lines(factory.render())[0]
+    if known:
+        assert header == SINCE + ("2 (0 by policy, 2 by you)" if count else "0")
+    else:
+        assert header.startswith(SINCE + ("at least 2 (" if count else "unknown ("))
+
+
+@pytest.mark.parametrize("minutes,known", [(60, True), (59, False)])
+def test_stale_sweep_and_an_earlier_window(factory, capsys, minutes, known):
+    factory.sweep(-AGE, ts=0)
+    factory.runs()
+    until = stamp(-AGE - 60 * minutes)
+    assert factory.cli("render", "--since", stamp(-172800), "--until", until) == 0
+    header = merged_lines(capsys.readouterr().out)[0]
+    assert header == ("- **Merged** since 2026-12-01 02:01 UTC: "
+                      + ("0" if known else "unknown (last good sweep 21h 46m ago)"))
+
+
+@pytest.mark.parametrize("index", [
+    None, "{", "[]", {}, {"sweep": None}, {"sweep": []}, {"sweep": "ok"},
+    {"sweep": {"status": "ok"}}, {"sweep": {"status": "ok", "last_ok": 5}},
+    {"sweep": {"status": "ok", "last_ok": "yesterday"}},
+    {"sweep": {"status": "unknown", "last_ok": stamp()}}])
+@pytest.mark.parametrize("count", [0, 2])
+def test_no_usable_sweep_time(factory, index, count):
+    if isinstance(index, dict):
+        index = json.dumps(dict(ts=stamp(), **index))
+    if index is not None:
+        (factory.folder / "index.json").write_text(index)
+    factory.runs(*(merge(n, -20000 - n) for n in range(count)))
+    lines = merged_lines(factory.render())
+    assert lines[0] == SINCE + ("at least 2 (0 by policy, 2 by you), no good sweep time" if count
+                                else "unknown (no good sweep time)")
+    assert len(lines) == 1 + count
+
+
+def test_old_index_still_dates_the_sweep(factory):
+    factory.sweep(-3600)
+    factory.runs()
+    section = factory.render()
+    assert "- index stale 1h 0m" in section
+    assert merged_lines(section) == [SINCE + "0"]
+
+
+@pytest.fixture
+def notes(monkeypatch):
+    written = []
+    monkeypatch.setattr(obsidian_utils, "write_vault_note",
+                        lambda vault, folder, filename, content: written.append(content))
+    return written
+
+
+def saved_start(factory):
+    return json.loads(factory.state.read_text())["ts"]
+
+
+@pytest.mark.parametrize("have_state", [True, False])
+@pytest.mark.parametrize("early", [(), (merge(2, -70000),)])
+def test_digest_after_an_outage_covers_the_gap(factory, notes, have_state, early):
+    start = stamp(-86400)
+    if have_state:
+        factory.state.write_text(json.dumps({"v": 1, "ts": start}))
+    factory.sweep(-AGE, ts=0)
+    factory.runs(*early)
+    assert factory.cli("write") == 0
+    assert merged_lines(notes[0])[0].startswith(SINCE + ("at least 1 (" if early else "unknown ("))
+    assert saved_start(factory) == start
+
+    factory.runs(*early, merge(1, -30000))
+    factory.sweep(43200)
+    assert factory.cli("write", now=stamp(43200)) == 0
+    assert merged_lines(notes[1])[0].startswith(SINCE + str(1 + len(early)) + " (")
+    assert "brain #1 " in notes[1]
+    assert saved_start(factory) == stamp(39600)
+
+
+def test_merge_held_back_on_a_normal_day_is_listed_once(factory, notes):
+    factory.sweep(-1800, ts=0)
+    factory.runs()
+    assert factory.cli("write") == 0
+    assert saved_start(factory) == stamp(-5400)
+    factory.runs(merge(1, -2400))
+    for n in (1, 2):
+        factory.sweep(43200 * n)
+        assert factory.cli("write", now=stamp(43200 * n)) == 0
+    assert ["brain #1 " in note for note in notes] == [False, True, False]
+
+
+@pytest.mark.parametrize("saved,expected", [(-600, -600), (-7200, -3600), (60, -3600)])
+def test_saved_start_only_moves_forward(factory, notes, saved, expected):
+    """A saved start after now is not usable, so it falls back to the last day."""
+    factory.state.write_text(json.dumps({"v": 1, "ts": stamp(saved)}))
+    factory.sweep(0)
+    factory.runs()
+    assert factory.cli("write") == 0
+    assert saved_start(factory) == stamp(expected)
+    assert (SINCE in notes[0]) == (saved > 0)

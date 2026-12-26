@@ -15,6 +15,8 @@ import obsidian_utils
 INDEX_STALE_S = 360
 SKEW_S = 60
 SWEEP_STALE_S = 10800
+# The sweep records a merge only 60 minutes after it (MESSAGE_WINDOW in factory-metrics.py).
+HOLD_BACK = timedelta(minutes=60)
 DEFAULT_METRICS = "~/.claude/factory/metrics/scripts/factory-metrics.py"
 BUCKETS = ("Running", "Stalled", "Waiting on you")
 
@@ -89,7 +91,26 @@ def _read_state(path):
         return None
 
 
-def _merged(path, since, until):
+def _last_good_sweep(index, now):
+    """When the sweep last read every repo, or None. An index too old to show still dates it."""
+    sweep = index.get("sweep")
+    if not isinstance(sweep, dict) or sweep.get("status") != "ok":
+        return None
+    last_ok = _timestamp(sweep.get("last_ok"))
+    if last_ok is None or (last_ok - now).total_seconds() > SKEW_S:
+        return None
+    return last_ok
+
+
+def _merged(path, since, until, now, last_ok):
+    """The merge lines, and the time up to which every merge is recorded (None: count not known)."""
+    if last_ok is None:
+        recorded_to, doubt = None, "no good sweep time"
+    else:
+        recorded_to = last_ok - HOLD_BACK
+        doubt = f"last good sweep {_age(max(0, (now - last_ok).total_seconds()))} ago"
+        if (now - last_ok).total_seconds() > SWEEP_STALE_S and until > recorded_to:
+            recorded_to = None
     latest = {}
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     try:
@@ -112,9 +133,9 @@ def _merged(path, since, until):
                 if key not in latest or written >= latest[key][0]:
                     latest[key] = (written, row)
     except FileNotFoundError:
-        return ["- **Merged:** unknown (no runs.jsonl)"], False
+        return ["- **Merged:** unknown (no runs.jsonl)"], None
     except OSError:
-        return ["- **Merged:** unknown (unreadable runs.jsonl)"], False
+        return ["- **Merged:** unknown (unreadable runs.jsonl)"], None
 
     details = []
     policy_count = 0
@@ -125,13 +146,19 @@ def _merged(path, since, until):
         label = f"{repo} #{pr}" + (f" ({issues})" if issues else "")
         details.append(f"  - {label}, by {'policy' if policy else 'you'}")
     count = len(details)
-    header = f"- **Merged** since {_display(since)}: {count}"
+    known = recorded_to is not None
+    header = f"- **Merged** since {_display(since)}: "
     if count:
+        header += f"{'' if known else 'at least '}{count}"
         header += f" ({policy_count} by policy, {count - policy_count} by you)"
-    return [header, *details], True
+        header += "" if known else f", {doubt}"
+    else:
+        header += "0" if known else f"unknown ({doubt})"
+    return [header, *details], recorded_to
 
 
-def _fresh_index(path, now):
+def _read_index(path, now):
+    """The index as read ({} if it can't be), and a warning when it is not fresh."""
     try:
         index = _read_object(path)
     except FileNotFoundError:
@@ -140,12 +167,12 @@ def _fresh_index(path, now):
         return {}, "- index stale: unreadable index.json"
     ts = _timestamp(index.get("ts"))
     if ts is None:
-        return {}, "- index stale: invalid ts"
+        return index, "- index stale: invalid ts"
     age = (now - ts).total_seconds()
     if age < -SKEW_S:
-        return {}, f"- index stale: {_age(-age)} in the future"
+        return index, f"- index stale: {_age(-age)} in the future"
     if age > INDEX_STALE_S:
-        return {}, f"- index stale {_age(age)}"
+        return index, f"- index stale {_age(age)}"
     return index, None
 
 
@@ -259,21 +286,22 @@ def _render(config, home, now, since, until, state, runner):
     folder = Path(home or config.get("factory_home") or "~").expanduser() / ".claude/factory"
     index_path, runs_path = folder / "index.json", folder / "runs.jsonl"
     if not index_path.exists() and not runs_path.exists():
-        return "", None, False
-    index, warning = _fresh_index(index_path, now)
-    merged_lines, merged_ok = _merged(runs_path, since, until)
+        return "", None, None
+    # Index before runs: a sweep that ends in between can repeat a merge, never hide one.
+    index, warning = _read_index(index_path, now)
+    last_ok = _last_good_sweep(index, now)
+    merged_lines, recorded_to = _merged(runs_path, since, until, now, last_ok)
     lines = ["## Factory", "", f"_As of {_display(now)}._", "", *merged_lines]
     if warning:
         lines.append(warning)
+        index = {}
     lines.extend(_activity(index))
     lines.append(_spend(config, runner))
     verdicts, age, reason = _lanes(config, runner)
     previous = (state or {}).get("verdicts")
     lines.extend(_lane_lines(verdicts, previous if isinstance(previous, dict) else None, reason))
     if index:
-        sweep = index.get("sweep") or {}
-        last_ok = _timestamp(sweep.get("last_ok"))
-        if sweep.get("status") != "ok" or last_ok is None:
+        if last_ok is None:
             lines.append("- metrics unknown")
         else:
             sweep_age = (now - last_ok).total_seconds()
@@ -281,7 +309,7 @@ def _render(config, home, now, since, until, state, runner):
                 age = max(sweep_age, age or 0)
     if age is not None:
         lines.append(f"- metrics stale {_age(age)}")
-    return "\n".join(lines) + "\n", verdicts, merged_ok
+    return "\n".join(lines) + "\n", verdicts, recorded_to
 
 
 def _unavailable(exc):
@@ -318,10 +346,12 @@ def _write(args, now, runner):
     path = _state_path(args.state)
     state = _read_state(path)
     previous = state or {}
-    since = _timestamp(previous.get("ts")) or now - timedelta(days=1)
+    since = _timestamp(previous.get("ts"))
+    if since is None or since > now:
+        since = now - timedelta(days=1)
     render_failed = False
     try:
-        section, verdicts, merged_ok = _render(config, args.home, now, since, now, state, runner)
+        section, verdicts, recorded_to = _render(config, args.home, now, since, now, state, runner)
     except Exception as exc:
         section = _unavailable(exc)
         render_failed = True
@@ -340,11 +370,10 @@ def _write(args, now, runner):
     if error:
         raise OSError(error)
     if not render_failed:
-        new_state = {"v": 1}
-        if merged_ok:
-            new_state["ts"] = now.isoformat().replace("+00:00", "Z")
-        elif "ts" in previous:
-            new_state["ts"] = previous["ts"]
+        # The next digest starts where the record is complete, not at now, or a merge that is
+        # recorded later would be in no digest. An unknown count keeps this digest's start.
+        start = since if recorded_to is None else max(since, recorded_to)
+        new_state = {"v": 1, "ts": start.isoformat().replace("+00:00", "Z")}
         if not isinstance(verdicts, dict):
             verdicts = previous.get("verdicts")
         if isinstance(verdicts, dict):
