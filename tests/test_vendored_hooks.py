@@ -186,7 +186,7 @@ def _write_bound_token(repo, cwd, **overrides):
     created = int(time.time())
     staged = _git(repo, "diff", "--cached", "--name-only", cwd=cwd).splitlines()
     token = {"created": created, "expires": created + 300,
-             "staged_files": len(staged), "checks_run": "tests",
+             "staged_files": len(staged), "checks_run": "secrets,tests",
              "head": _git(repo, "rev-parse", "HEAD", cwd=cwd),
              "tree": _git(repo, "write-tree", cwd=cwd),
              "worktree": os.path.realpath(

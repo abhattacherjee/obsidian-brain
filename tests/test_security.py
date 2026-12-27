@@ -5082,7 +5082,7 @@ class TestPreflightTokenSurvivesADeniedCall:
         of None removes one."""
         now = int(time.time())
         data = {"created": now, "expires": now + 300, "staged_files": 1,
-                "checks_run": "tests"}
+                "checks_run": "secrets,tests"}
         if bound:
             data["head"] = self._git(work, env, "rev-parse", "HEAD")
             data["tree"] = self._git(work, env, "write-tree")
@@ -5631,6 +5631,7 @@ class TestPreflightTokenSurvivesADeniedCall:
         work, env, token = repo
         (work / "scripts").mkdir()
         shutil.copy("scripts/commit-preflight.sh", work / "scripts")
+        shutil.copy("scripts/pre-commit.sh", work / "scripts")
         (work / "f.txt").write_text("x")
         self._git(work, env, "add", "f.txt")
         proc = subprocess.run(
@@ -5662,6 +5663,7 @@ class TestPreflightTokenSurvivesADeniedCall:
         if not (work / "scripts").exists():
             (work / "scripts").mkdir()
             shutil.copy("scripts/commit-preflight.sh", work / "scripts")
+            shutil.copy("scripts/pre-commit.sh", work / "scripts")
         return subprocess.run(
             ["bash", "scripts/commit-preflight.sh", *args],
             cwd=work, env=self._isolated_home(work, env), capture_output=True,
