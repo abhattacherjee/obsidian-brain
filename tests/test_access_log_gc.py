@@ -216,9 +216,8 @@ def test_ensure_index_skips_gc_when_no_note_exceeds_keep(indexed, monkeypatch):
 
 
 def test_ensure_index_gc_error_does_not_rebuild_the_db(indexed, monkeypatch, capsys):
-    """ensure_index treats sqlite3.DatabaseError as a corrupt DB and deletes
-    it. A GC failure (e.g. a lock) must not reach that branch, or a busy
-    log would wipe the whole index and every access row."""
+    """A GC failure (e.g. a lock) is reported and swallowed: a busy log must
+    neither fail the sync nor cost the index and its access rows."""
     vault, paths, db = indexed
     monkeypatch.setattr(vault_index, "ACCESS_LOG_KEEP_PER_NOTE", 1)
     _insert(db, [(paths[0], time.time() - 5), (paths[0], time.time())])
