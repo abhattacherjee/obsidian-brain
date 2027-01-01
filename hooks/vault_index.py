@@ -1181,6 +1181,29 @@ def _is_damaged_index(exc: sqlite3.DatabaseError) -> bool:
     return type(exc) is sqlite3.DatabaseError
 
 
+_WAY_OUT = (
+    "Try again. If it keeps failing and the disk is healthy: for the default index only, "
+    "/vault-reindex --full rebuilds it, but clears its usage history, themes and Timeline "
+    "lines. It does not touch any other index file.")
+
+
+def _describe_error(exc: sqlite3.Error) -> str:
+    """The error's kind and code, never SQLite's text: that can quote a note."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is None:
+        return type(exc).__name__
+    return f"{type(exc).__name__}, {getattr(exc, 'sqlite_errorname', 'SQLite code')} {code}"
+
+
+def _safe_error(exc: sqlite3.Error, db_path: str) -> sqlite3.Error:
+    """An error of the same kind and code that callers can print and log."""
+    safe = type(exc)(f"{_describe_error(exc)} in the vault index {db_path}. {_WAY_OUT}")
+    for name in ("sqlite_errorcode", "sqlite_errorname"):
+        if hasattr(exc, name):
+            setattr(safe, name, getattr(exc, name))
+    return safe
+
+
 def _file_id(path: str) -> tuple[int, int] | None:
     """Which file is at *path* now, or None when there is none."""
     try:
@@ -1222,17 +1245,20 @@ def _move_index_files(db_path: str) -> str:
     moved = []
     try:
         for suffix in ("-wal", "-shm", ""):
-            if suffix and not os.path.exists(db_path + suffix):
-                continue
-            os.chmod(db_path + suffix, 0o600)
+            try:
+                os.chmod(db_path + suffix, 0o600)
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
             os.rename(db_path + suffix, kept + suffix)
             moved.append(suffix)
     except OSError:
         for suffix in moved:
             try:
-                if os.path.lexists(db_path + suffix):
-                    raise FileExistsError("another session has made a new one")
-                os.rename(kept + suffix, db_path + suffix)
+                # Unlike a rename, a link never replaces a file another session has made.
+                os.link(kept + suffix, db_path + suffix)
+                os.remove(kept + suffix)
             except OSError as exc:
                 print(f"[vault-index] could not move {kept + suffix} back: {exc}", file=sys.stderr)
         raise
@@ -1277,13 +1303,15 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
     Rebuilds the index only when SQLite reports the file as damaged, or when
     a schema rebuild leaves it unusable. The old file is set aside first (see
     _set_index_aside). Any other sqlite3.DatabaseError (a lock, a disk error,
-    a full disk) is raised and the index is kept (#587). After the sync, trims
+    a full disk) is raised and the index is kept (#587). A raised error has
+    SQLite's class and code but not its text (_safe_error). After the sync, trims
     access_log when a note has more than ACCESS_LOG_KEEP_PER_NOTE rows
     (#448); a GC failure is reported and never treated as corruption.
     """
     if db_path is None:
         db_path = _default_db_path()
     schema_removed = False
+    error = None
 
     # Ensure parent directory exists
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -1328,21 +1356,28 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
         finally:
             conn.close()
     except sqlite3.DatabaseError as exc:
-        if not isinstance(exc, _UnusableSchemaError) and not _is_damaged_index(exc):
+        error = _safe_error(exc, db_path)
+        what = _describe_error(exc)
+        damaged = isinstance(exc, _UnusableSchemaError) or _is_damaged_index(exc)
+
+    # Handled after the except block: raised inside it, a later error would carry
+    # SQLite's first one, and its text, into every traceback.
+    if error is not None:
+        if not damaged:
             # The error says nothing about damage: a rebuild would lose data.
             outcome = ("old index already removed for a schema rebuild, which did not finish"
                        if schema_removed else "index kept, not rebuilt")
-            print(f"[vault-index] {type(exc).__name__}: {exc}; {outcome}: {db_path}",
-                  file=sys.stderr)
-            raise
+            print(f"[vault-index] {what}; {outcome}: {db_path}", file=sys.stderr)
+            raise error
         try:
             kept = _set_index_aside(db_path, index_id)
         except OSError as move_exc:
-            print(f"[vault-index] Damaged index ({exc}) could not be set aside ({move_exc}); "
+            print(f"[vault-index] Damaged index ({what}) could not be set aside ({move_exc}); "
                   f"index kept, not rebuilt: {db_path}", file=sys.stderr)
-            raise exc from move_exc
-        print(f"[vault-index] Damaged index ({exc}) kept as {kept}; rebuilding {db_path}",
+            raise error from move_exc
+        print(f"[vault-index] Damaged index ({what}) kept as {kept}; rebuilding {db_path}",
               file=sys.stderr)
+        error = None
         try:
             conn = _connect(db_path)
             try:
@@ -1357,10 +1392,13 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
                 _report_unreadable_dirs(stats)
             finally:
                 conn.close()
-        except sqlite3.Error as rebuild_exc:
-            print(f"[vault-index] {type(rebuild_exc).__name__}: {rebuild_exc}; index not rebuilt, "
-                  f"damaged index kept as {kept}", file=sys.stderr)
-            raise
+        except sqlite3.Error as exc:
+            error = _safe_error(exc, db_path)
+            what = _describe_error(exc)
+        if error is not None:
+            print(f"[vault-index] {what}; index not rebuilt, damaged index kept as {kept}",
+                  file=sys.stderr)
+            raise error
         print(f"[vault-index] index rebuilt: {db_path}", file=sys.stderr)
 
     # Set permissions
@@ -1583,7 +1621,7 @@ def _gc_access_log_if_needed(conn: sqlite3.Connection) -> None:
         if _access_log_over_keep(conn, keep):
             gc_access_log(conn, keep)
     except sqlite3.Error as exc:
-        print(f"[vault-index] access_log GC skipped: {exc}", file=sys.stderr)
+        print(f"[vault-index] access_log GC skipped: {_describe_error(exc)}", file=sys.stderr)
 
 
 def _access_log_count(conn: sqlite3.Connection) -> int:
