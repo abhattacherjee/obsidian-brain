@@ -8,6 +8,7 @@ DB location: ~/.claude/obsidian-brain-vault.db (outside vault, alongside config)
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -20,7 +21,7 @@ import tempfile
 import time
 from collections import defaultdict
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 # --- #229 Slice A: TF-IDF + theme primitives moved to sibling modules.
@@ -221,7 +222,11 @@ def _connect(db_path: str) -> sqlite3.Connection:
                 "Pass an isolated db_path or set OBSIDIAN_BRAIN_DB."
             )
     conn = sqlite3.connect(db_path, timeout=5.0)
-    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except BaseException:
+        conn.close()  # the traceback would keep it open while ensure_index rebuilds
+        raise
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1152,20 +1157,166 @@ def _report_unreadable_dirs(stats: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
+# SQLite's primary result codes for a damaged file: SQLITE_CORRUPT, SQLITE_NOTADB.
+_DAMAGED_INDEX_CODES = (11, 26)
+# Damaged index files kept beside the index; older ones are deleted (#587).
+DAMAGED_INDEX_KEEP = 3
+
+
+class _UnusableSchemaError(sqlite3.DatabaseError):
+    """The notes table still has no body column after a schema rebuild."""
+
+
+def _is_damaged_index(exc: sqlite3.DatabaseError) -> bool:
+    """True when SQLite says the file itself is corrupt or not a database.
+
+    Python gives SQLite's code from 3.11 on. Before that the class tells them
+    apart: damage is a plain DatabaseError, with many different messages, while
+    a lock, a disk error, a full disk or a file that cannot be opened is an
+    OperationalError and a broken constraint is an IntegrityError.
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in _DAMAGED_INDEX_CODES  # the low byte is the primary code
+    return type(exc) is sqlite3.DatabaseError
+
+
+_WAY_OUT = (
+    "Try again. If it keeps failing and the disk is healthy: for the default index only, "
+    "/vault-reindex --full rebuilds it, but clears its usage history, themes and Timeline "
+    "lines. It does not touch any other index file.")
+
+
+def _describe_error(exc: sqlite3.Error) -> str:
+    """The error's kind and code, never SQLite's text: that can quote a note."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is None:
+        return type(exc).__name__
+    return f"{type(exc).__name__}, {getattr(exc, 'sqlite_errorname', 'SQLite code')} {code}"
+
+
+def _safe_error(exc: sqlite3.Error, db_path: str) -> sqlite3.Error:
+    """An error of the same kind and code that callers can print and log."""
+    safe = type(exc)(f"{_describe_error(exc)} in the vault index {db_path}. {_WAY_OUT}")
+    for name in ("sqlite_errorcode", "sqlite_errorname"):
+        if hasattr(exc, name):
+            setattr(safe, name, getattr(exc, name))
+    return safe
+
+
+def _file_id(path: str) -> tuple[int, int] | None:
+    """Which file is at *path* now, or None when there is none."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _set_index_aside(db_path: str, damaged_id: tuple[int, int] | None) -> str:
+    """Rename the index and its WAL files to ``<db>.corrupt-<UTC time>``.
+
+    *damaged_id* is the _file_id of the index that failed. When another file
+    is there now, a second process has already replaced it, and OSError is
+    raised so its new index is not moved. A lock on the folder keeps two
+    processes from moving files at the same time.
+    """
+    folder = os.open(os.path.dirname(db_path) or ".", os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if damaged_id is None or _file_id(db_path) != damaged_id:
+            raise OSError("another process has replaced it")
+        return _move_index_files(db_path)
+    finally:
+        os.close(folder)  # also drops the lock
+
+
+def _move_index_files(db_path: str) -> str:
+    """Rename the index and its WAL files; returns the index's new path.
+
+    The files hold note text, so each gets mode 0600. The index itself moves
+    last: moved first, a new index could start beside the old WAL. When a step
+    fails, the files already moved go back and the OSError is raised: nothing
+    is deleted. Afterwards only the newest DAMAGED_INDEX_KEEP sets stay.
+    """
+    kept = f"{db_path}.corrupt-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}"
+    if os.path.lexists(kept):
+        raise FileExistsError(f"{kept} exists")
+    moved = []
+    try:
+        for suffix in ("-wal", "-shm", ""):
+            try:
+                os.chmod(db_path + suffix, 0o600)
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            os.rename(db_path + suffix, kept + suffix)
+            moved.append(suffix)
+    except OSError:
+        for suffix in moved:
+            try:
+                # Unlike a rename, a link never replaces a file another session has made.
+                os.link(kept + suffix, db_path + suffix)
+                os.remove(kept + suffix)
+            except OSError as exc:
+                print(f"[vault-index] could not move {kept + suffix} back: {exc}", file=sys.stderr)
+        raise
+
+    # A session that opened the old index during the moves made new WAL files
+    # under the old names. With no new index there yet, they belong to the old one.
+    for suffix in ("-wal", "-shm"):
+        try:
+            if os.path.exists(db_path + suffix) and not os.path.exists(db_path):
+                os.chmod(db_path + suffix, 0o600)
+                os.rename(db_path + suffix, f"{kept}-late{suffix}")
+        except OSError as exc:
+            print(f"[vault-index] could not move {db_path + suffix}: {exc}", file=sys.stderr)
+    _prune_damaged_sets(db_path, kept)
+    return kept
+
+
+def _prune_damaged_sets(db_path: str, kept: str) -> None:
+    """Delete damaged sets past the newest DAMAGED_INDEX_KEEP, never *kept*."""
+    folder, name = os.path.split(db_path)
+    # A process that stopped part-way leaves a set without its index file.
+    pattern = re.compile("(" + re.escape(name) + r"\.corrupt-\d{8}T\d{12}Z)(?:(?:-late)?-(?:wal|shm))?")
+    try:
+        found = [match for match in map(pattern.fullmatch, os.listdir(folder or ".")) if match]
+    except OSError as exc:
+        print(f"[vault-index] could not list old damaged indexes: {exc}", file=sys.stderr)
+        return
+    # *kept* is the newest even when the clock went back and its name sorts first.
+    others = sorted({match[1] for match in found} - {os.path.basename(kept)}, reverse=True)
+    old = set(others[DAMAGED_INDEX_KEEP - 1:])
+    for match in found:
+        if match[1] in old:
+            try:
+                os.remove(os.path.join(folder, match[0]))
+            except OSError as exc:
+                print(f"[vault-index] could not delete an old damaged index: {exc}", file=sys.stderr)
+
+
 def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None) -> str:
     """Create or update the vault index. Returns the DB path.
 
-    Handles corrupt DB by deleting and recreating. A locked index raises
-    sqlite3.OperationalError and is never rebuilt. After the sync, trims
+    Rebuilds the index only when SQLite reports the file as damaged, or when
+    a schema rebuild leaves it unusable. The old file is set aside first (see
+    _set_index_aside). Any other sqlite3.DatabaseError (a lock, a disk error,
+    a full disk) is raised and the index is kept (#587). A raised error has
+    SQLite's class and code but not its text (_safe_error). After the sync, trims
     access_log when a note has more than ACCESS_LOG_KEEP_PER_NOTE rows
     (#448); a GC failure is reported and never treated as corruption.
     """
     if db_path is None:
         db_path = _default_db_path()
+    schema_removed = False
+    error = None
 
     # Ensure parent directory exists
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
 
+    index_id = _file_id(db_path)
     try:
         conn = _connect(db_path)
         try:
@@ -1187,7 +1338,9 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
                         if suffix == "":
                             print(f"[vault-index] Failed to remove {db_path}: {exc}",
                                   file=sys.stderr)
+                schema_removed = not os.path.exists(db_path)
                 conn = _connect(db_path)
+                index_id = _file_id(db_path)
                 _init_schema(conn)
                 _ensure_access_log_indexes(conn)
                 if _needs_importance_migration(conn):
@@ -1196,37 +1349,57 @@ def ensure_index(vault_path: str, folders: list[str], db_path: str | None = None
                     _add_tfidf_vector_column(conn)
                 _ensure_theme_indexes(conn)
                 if _needs_body_migration(conn):
-                    raise sqlite3.DatabaseError("body column missing after rebuild")
+                    raise _UnusableSchemaError("body column missing after rebuild")
             stats = _sync(conn, vault_path, folders)
             _report_unreadable_dirs(stats)
             _gc_access_log_if_needed(conn)
         finally:
             conn.close()
     except sqlite3.DatabaseError as exc:
-        # A locked index is healthy: deleting it would lose data.
-        if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
-            raise
-        # Corrupt DB — delete and recreate
-        print(f"[vault-index] Corrupt or incompatible DB ({exc}); rebuilding {db_path}",
-              file=sys.stderr)
-        for suffix in ("", "-wal", "-shm"):
-            try:
-                os.remove(db_path + suffix)
-            except OSError:
-                pass
-        conn = _connect(db_path)
+        error = _safe_error(exc, db_path)
+        what = _describe_error(exc)
+        damaged = isinstance(exc, _UnusableSchemaError) or _is_damaged_index(exc)
+
+    # Handled after the except block: raised inside it, a later error would carry
+    # SQLite's first one, and its text, into every traceback.
+    if error is not None:
+        if not damaged:
+            # The error says nothing about damage: a rebuild would lose data.
+            outcome = ("old index already removed for a schema rebuild, which did not finish"
+                       if schema_removed else "index kept, not rebuilt")
+            print(f"[vault-index] {what}; {outcome}: {db_path}", file=sys.stderr)
+            raise error
         try:
-            _init_schema(conn)
-            _ensure_access_log_indexes(conn)
-            if _needs_importance_migration(conn):
-                _add_importance_column(conn)
-            if _needs_tfidf_vector_migration(conn):
-                _add_tfidf_vector_column(conn)
-            _ensure_theme_indexes(conn)
-            stats = _sync(conn, vault_path, folders)
-            _report_unreadable_dirs(stats)
-        finally:
-            conn.close()
+            kept = _set_index_aside(db_path, index_id)
+        except OSError as move_exc:
+            print(f"[vault-index] Damaged index ({what}) could not be set aside ({move_exc}); "
+                  f"index kept, not rebuilt: {db_path}", file=sys.stderr)
+            raise error from move_exc
+        print(f"[vault-index] Damaged index ({what}) kept as {kept}; rebuilding {db_path}",
+              file=sys.stderr)
+        error = None
+        try:
+            conn = _connect(db_path)
+            try:
+                _init_schema(conn)
+                _ensure_access_log_indexes(conn)
+                if _needs_importance_migration(conn):
+                    _add_importance_column(conn)
+                if _needs_tfidf_vector_migration(conn):
+                    _add_tfidf_vector_column(conn)
+                _ensure_theme_indexes(conn)
+                stats = _sync(conn, vault_path, folders)
+                _report_unreadable_dirs(stats)
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            error = _safe_error(exc, db_path)
+            what = _describe_error(exc)
+        if error is not None:
+            print(f"[vault-index] {what}; index not rebuilt, damaged index kept as {kept}",
+                  file=sys.stderr)
+            raise error
+        print(f"[vault-index] index rebuilt: {db_path}", file=sys.stderr)
 
     # Set permissions
     try:
@@ -1441,15 +1614,14 @@ def gc_access_log(conn: sqlite3.Connection, keep: int | None = None) -> int:
 
 def _gc_access_log_if_needed(conn: sqlite3.Connection) -> None:
     """ensure_index's GC step: run gc_access_log only when a note is over
-    the cap. Any sqlite3.Error is reported and swallowed: ensure_index
-    treats sqlite3.DatabaseError as a corrupt DB and deletes it, and a busy
-    or locked access log must never cost the whole index."""
+    the cap. Any sqlite3.Error is reported and swallowed: a busy or locked
+    access log must never fail the sync or cost the whole index."""
     try:
         keep = ACCESS_LOG_KEEP_PER_NOTE
         if _access_log_over_keep(conn, keep):
             gc_access_log(conn, keep)
     except sqlite3.Error as exc:
-        print(f"[vault-index] access_log GC skipped: {exc}", file=sys.stderr)
+        print(f"[vault-index] access_log GC skipped: {_describe_error(exc)}", file=sys.stderr)
 
 
 def _access_log_count(conn: sqlite3.Connection) -> int:

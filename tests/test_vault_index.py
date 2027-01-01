@@ -1,9 +1,13 @@
 """Tests for hooks/vault_index.py — SQLite + FTS5 vault index."""
 
+import fcntl
 import os
 import sqlite3
+import sys
 import time
+import traceback
 from datetime import date, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -1170,8 +1174,10 @@ class TestCorruptDB:
                 "INSERT INTO timeline_rollups (project_key, period, level, fingerprint, status, "
                 "leaf_count, prompt_version, built_at) VALUES ('p', '2026-W01', 2, 'f', 'ok', 2, 't1', '')")
             holder.execute("BEGIN IMMEDIATE")
-            with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with pytest.raises(sqlite3.OperationalError) as caught:
                 vault_index.ensure_index(str(tmp_vault), ["claude-sessions"], db_path=db_path)
+            if sys.version_info >= (3, 11):  # callers can still tell a lock, by its code
+                assert caught.value.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
             holder.execute("ROLLBACK")
         finally:
             holder.close()
@@ -1182,6 +1188,548 @@ class TestCorruptDB:
         finally:
             conn.close()
         assert [row[0] for row in rows] == ["2026-W01"]
+
+
+def _sqlite_error(message, code=None, cls=sqlite3.OperationalError):
+    """An error as SQLite raises it; Python before 3.11 gives no code."""
+    exc = cls(message)
+    if code is not None:
+        exc.sqlite_errorcode = code
+    return exc
+
+
+def _raise(exc):
+    def raiser(*args, **kwargs):
+        raise exc
+
+    return raiser
+
+
+def _access_paths(db_path):
+    """Read the access log of the file on disk, through a new connection."""
+    conn = sqlite3.connect(db_path)
+    try:
+        return [row[0] for row in conn.execute("SELECT note_path FROM access_log")]
+    finally:
+        conn.close()
+
+
+def _kept_files(db_path):
+    folder, name = os.path.split(db_path)
+    return sorted(f for f in os.listdir(folder) if f.startswith(name + ".corrupt-"))
+
+
+class TestIndexErrors:
+    """#587: only real corruption rebuilds the index, and the damaged file is kept."""
+
+    FOLDERS = ["claude-sessions"]
+
+    @pytest.fixture
+    def seeded(self, tmp_vault):
+        """An index that holds one access row, which a rebuild would lose."""
+        _write_note(
+            tmp_vault / "claude-sessions" / "note.md",
+            {"type": "claude-session", "date": "2026-04-10", "project": "proj"},
+            body="# Session: Seed\n\nBody.",
+        )
+        db_path = str(tmp_vault / "test.db")
+        vault_index.ensure_index(str(tmp_vault), self.FOLDERS, db_path=db_path)
+        conn = sqlite3.connect(db_path)
+        conn.execute("INSERT INTO access_log (note_path, timestamp, context_type) VALUES ('marker', 1.0, 't')")
+        conn.commit()
+        conn.close()
+        return str(tmp_vault), db_path
+
+    def _assert_kept(self, db_path, inode, err, message):
+        assert os.stat(db_path).st_ino == inode
+        assert _access_paths(db_path) == ["marker"]
+        assert _kept_files(db_path) == []
+        assert message in err
+        assert "index kept, not rebuilt" in err
+
+    @pytest.mark.parametrize("step", ["_init_schema", "_sync"])
+    @pytest.mark.parametrize("exc", [
+        _sqlite_error("disk I/O error", 10),
+        _sqlite_error("disk I/O error", 266),  # SQLITE_IOERR_READ
+        _sqlite_error("disk I/O error"),
+        _sqlite_error("database or disk is full", 13),
+        _sqlite_error("database or disk is full"),
+        _sqlite_error("attempt to write a readonly database", 8),
+        _sqlite_error("no such column: x", 1),
+        _sqlite_error("UNIQUE constraint failed: notes.path", 1555, sqlite3.IntegrityError),
+        _sqlite_error("UNIQUE constraint failed: notes.path", None, sqlite3.IntegrityError),
+    ], ids=lambda e: f"{e}-{getattr(e, 'sqlite_errorcode', 'nocode')}")
+    def test_other_errors_raise_and_keep_the_file(self, seeded, monkeypatch, capsys, step, exc):
+        vault, db_path = seeded
+        inode = os.stat(db_path).st_ino
+        with monkeypatch.context() as m:
+            m.setattr(vault_index, step, _raise(exc))
+            with pytest.raises(type(exc), match="/vault-reindex --full") as caught:
+                vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        # Same kind and code, the file's path and the way out.
+        code = getattr(exc, "sqlite_errorcode", None)
+        assert getattr(caught.value, "sqlite_errorcode", None) == code
+        what = type(exc).__name__ + (f", SQLite code {code}" if code else "")
+        assert str(caught.value).startswith(f"{what} in the vault index {db_path}. ")
+        assert "for the default index only, /vault-reindex --full" in str(caught.value)
+        assert "It does not touch any other index file." in str(caught.value)
+        self._assert_kept(db_path, inode, capsys.readouterr().err, what)
+
+    @pytest.mark.parametrize("first,second", [
+        (_sqlite_error("database is locked: zanzibarword", 5), None),
+        (_sqlite_error("malformed zanzibarword", 11, sqlite3.DatabaseError), None),
+        (_sqlite_error("malformed zanzibarword", 11, sqlite3.DatabaseError),
+         _sqlite_error("disk full zanzibarword", 13)),
+    ], ids=["kept", "cannot-move", "rebuild-fails"])
+    def test_sqlite_text_is_in_no_message_or_traceback(self, seeded, monkeypatch, capsys, first, second):
+        vault, db_path = seeded
+        errors = [first, second]
+        monkeypatch.setattr(vault_index, "_sync", lambda *args: _raise(errors.pop(0))())
+        if second is None:
+            monkeypatch.setattr(vault_index, "_set_index_aside", _raise(OSError("cannot move")))
+        with pytest.raises(sqlite3.DatabaseError) as caught:
+            vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        shown = "".join(traceback.format_exception(type(caught.value), caught.value, caught.value.__traceback__))
+        assert "zanzibarword" not in shown + capsys.readouterr().err
+        linked, seen = [caught.value], []
+        while linked:  # not even a hidden context holds it
+            exc = linked.pop()
+            if exc is not None and exc not in seen:
+                seen.append(exc)
+                assert "zanzibarword" not in str(exc)
+                linked += [exc.__cause__, exc.__context__]
+
+    def test_note_text_in_an_sqlite_error_is_never_shown(self, seeded, capsys):
+        """A stored note that is not valid UTF-8: SQLite's message quotes it."""
+        vault, db_path = seeded
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE notes SET body = CAST(? AS TEXT)", (b"zanzibarword \xff",))
+        conn.commit()
+        with pytest.raises(sqlite3.OperationalError, match="zanzibarword"):
+            conn.execute("SELECT body FROM notes").fetchall()
+        conn.close()
+        note = Path(vault) / "claude-sessions" / "note.md"
+        _write_note(
+            note,
+            {"type": "claude-session", "date": "2026-04-10", "project": "proj"},
+            body="# Session: Edited\n\nNew body.",
+        )
+        os.utime(note, (2_000_000_000, 2_000_000_000))
+        inode = os.stat(db_path).st_ino
+        with pytest.raises(sqlite3.OperationalError, match="/vault-reindex --full") as caught:
+            vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        shown = "".join(traceback.format_exception(type(caught.value), caught.value, caught.value.__traceback__))
+        err = capsys.readouterr().err
+        assert "zanzibarword" not in shown + err
+        self._assert_kept(db_path, inode, err, "OperationalError")
+
+    def test_wal_that_cannot_be_checked_is_not_left_behind(self, seeded, monkeypatch):
+        vault, db_path = seeded
+        with open(db_path + "-wal", "wb") as fh:
+            fh.write(b"wal bytes")
+        real = os.stat
+
+        def stat(path, *args, **kwargs):  # os.path.exists reads this error as "no file"
+            if path == db_path + "-wal":
+                raise OSError(5, "Input/output error")
+            return real(path, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(os, "stat", stat)
+            kept = vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        assert not os.path.exists(db_path + "-wal")
+        with open(kept + "-wal", "rb") as fh:
+            assert fh.read() == b"wal bytes"
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can open any file")
+    def test_file_that_cannot_be_opened_is_kept(self, seeded, capsys):
+        vault, db_path = seeded
+        inode = os.stat(db_path).st_ino
+        os.chmod(db_path, 0)
+        try:
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        finally:
+            os.chmod(db_path, 0o600)
+        if sys.version_info >= (3, 11):
+            assert caught.value.sqlite_errorcode & 0xFF == sqlite3.SQLITE_CANTOPEN
+        self._assert_kept(db_path, inode, capsys.readouterr().err, "OperationalError")
+
+    @pytest.mark.parametrize("damage", ["malformed", "not a database"])
+    def test_damaged_file_is_rebuilt_and_kept_beside_it(self, seeded, capsys, damage):
+        vault, db_path = seeded
+        with open(db_path, "r+b") as fh:
+            if damage == "malformed":
+                fh.seek(100)  # past the header: still a database, with a broken first page
+            fh.write(b"\xff" * 2000)
+        with open(db_path, "rb") as fh:
+            damaged = fh.read()
+        os.chmod(db_path, 0o644)
+
+        vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
+        conn.close()
+        assert _access_paths(db_path) == []
+        kept = [f for f in _kept_files(db_path) if not f.endswith(("-wal", "-shm"))]
+        assert len(kept) == 1
+        kept_path = os.path.join(os.path.dirname(db_path), kept[0])
+        with open(kept_path, "rb") as fh:
+            assert fh.read() == damaged
+        assert os.stat(kept_path).st_mode & 0o777 == 0o600
+        err = capsys.readouterr().err
+        assert "Damaged index (DatabaseError" in err
+        assert kept_path in err
+        assert "index rebuilt" in err
+
+    def test_wal_moves_with_the_damaged_file(self, seeded):
+        vault, db_path = seeded
+        for suffix in ("", "-wal", "-shm"):
+            with open(db_path + suffix, "wb") as fh:
+                fh.write(b"not sqlite" + suffix.encode())
+        kept = vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        for suffix in ("", "-wal", "-shm"):
+            assert not os.path.exists(db_path + suffix)
+            with open(kept + suffix, "rb") as fh:
+                assert fh.read() == b"not sqlite" + suffix.encode()
+            assert os.stat(kept + suffix).st_mode & 0o777 == 0o600
+
+    def test_damaged_file_that_cannot_be_moved_stays_and_raises(self, seeded, monkeypatch, capsys):
+        vault, db_path = seeded
+        for suffix in ("", "-wal"):
+            with open(db_path + suffix, "wb") as fh:
+                fh.write(b"not sqlite" * 100)
+        real = os.rename
+
+        def rename(src, dest):
+            if src == db_path:
+                raise PermissionError(13, "denied")
+            return real(src, dest)
+
+        with monkeypatch.context() as m:
+            m.setattr(vault_index.os, "rename", rename)
+            m.setattr(vault_index, "_connect", _raise(_sqlite_error("file is not a database", 26)))
+            with pytest.raises(sqlite3.DatabaseError, match="in the vault index"):
+                vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        for suffix in ("", "-wal"):
+            with open(db_path + suffix, "rb") as fh:
+                assert fh.read() == b"not sqlite" * 100
+        assert _kept_files(db_path) == []
+        assert "index kept, not rebuilt" in capsys.readouterr().err
+
+    def test_only_the_newest_kept_files_stay(self, seeded):
+        vault, db_path = seeded
+        bystander = db_path + ".corrupt-mine"
+        with open(bystander, "w") as fh:
+            fh.write("x")
+        names = []
+        for _ in range(vault_index.DAMAGED_INDEX_KEEP + 2):
+            with open(db_path, "wb") as fh:
+                fh.write(b"not sqlite" * 100)
+            with open(db_path + "-wal", "wb") as fh:
+                fh.write(b"x")
+            kept = vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+            names.append(os.path.basename(kept))
+        expected = [n + s for n in names[-vault_index.DAMAGED_INDEX_KEEP:] for s in ("", "-wal")]
+        assert _kept_files(db_path) == sorted(expected + [os.path.basename(bystander)])
+
+    def test_second_process_does_not_move_the_fresh_index(self, seeded, monkeypatch, capsys):
+        """Another process replaces the damaged index after this one has read it."""
+        vault, db_path = seeded
+        real = vault_index._connect
+
+        def connect(path):
+            monkeypatch.setattr(vault_index, "_connect", real)
+            vault_index._set_index_aside(path, vault_index._file_id(path))
+            vault_index.ensure_index(vault, self.FOLDERS, db_path=path)
+            raise _sqlite_error("database disk image is malformed", 11, sqlite3.DatabaseError)
+
+        monkeypatch.setattr(vault_index, "_connect", connect)
+        with pytest.raises(sqlite3.DatabaseError, match="SQLite code 11"):
+            vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        assert "another process has replaced it" in capsys.readouterr().err
+        kept = [f for f in _kept_files(db_path) if not f.endswith(("-wal", "-shm"))]
+        assert len(kept) == 1
+        assert _access_paths(os.path.join(os.path.dirname(db_path), kept[0])) == ["marker"]
+        # The next call simply works, on the index the other process built.
+        fresh = os.stat(db_path).st_ino
+        vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        assert os.stat(db_path).st_ino == fresh
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
+        conn.close()
+
+    def test_held_folder_lock_raises_at_once_and_keeps_the_index(self, seeded, capsys):
+        vault, db_path = seeded
+        with open(db_path, "wb") as fh:
+            fh.write(b"not sqlite" * 100)
+        inode = os.stat(db_path).st_ino
+        held = os.open(os.path.dirname(db_path), os.O_RDONLY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_SH)  # refused only when the code asks for an exclusive lock
+            with pytest.raises(sqlite3.DatabaseError, match="in the vault index"):
+                vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        finally:
+            os.close(held)
+        assert os.stat(db_path).st_ino == inode
+        assert _kept_files(db_path) == []
+        assert "index kept, not rebuilt" in capsys.readouterr().err
+
+    def test_open_connection_to_the_moved_file_does_not_touch_the_new_index(self, seeded):
+        """Another session has the index open, with rows still in the WAL, while it is moved."""
+        vault, db_path = seeded
+        insert = "INSERT INTO access_log (note_path, timestamp, context_type) VALUES (?, 2.0, 't')"
+        holder = sqlite3.connect(db_path)
+        holder.execute(insert, ("in-wal",))
+        holder.commit()
+        assert os.path.getsize(db_path + "-wal") > 0
+        kept = vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        fresh = sqlite3.connect(db_path)
+        fresh.execute(insert, ("new",))
+        fresh.commit()
+        holder.close()
+        assert os.path.getsize(db_path + "-wal") > 0  # closing the old one left the new WAL alone
+        assert _access_paths(db_path) == ["new"]
+        fresh.close()
+        assert _access_paths(db_path) == ["new"]
+        assert sorted(_access_paths(kept)) == ["in-wal", "marker"]
+
+    @pytest.mark.parametrize("damaged", [True, False])
+    def test_stop_between_the_wal_and_the_index_loses_no_file(self, seeded, monkeypatch, damaged):
+        """The process dies after the -wal moved; the next call must delete nothing."""
+        vault, db_path = seeded
+        if damaged:
+            with open(db_path, "wb") as fh:
+                fh.write(b"not sqlite" * 100)
+        with open(db_path + "-wal", "wb") as fh:
+            fh.write(b"wal bytes")
+        real = os.rename
+
+        def rename(src, dest):
+            if src == db_path:
+                raise SystemExit  # as a killed process: no clean-up runs
+            return real(src, dest)
+
+        with monkeypatch.context() as m:
+            m.setattr(vault_index.os, "rename", rename)
+            with pytest.raises(SystemExit):
+                vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        folder = os.path.dirname(db_path)
+        wals = [f for f in _kept_files(db_path) if f.endswith("-wal")]
+        contents = []
+        for name in wals:
+            with open(os.path.join(folder, name), "rb") as fh:
+                contents.append(fh.read())
+        assert b"wal bytes" in contents
+        mains = [f for f in _kept_files(db_path) if not f.endswith(("-wal", "-shm"))]
+        assert len(mains) == (1 if damaged else 0)
+        assert _access_paths(db_path) == ([] if damaged else ["marker"])
+
+    def test_part_moved_sets_count_toward_the_limit(self, seeded):
+        vault, db_path = seeded
+        for day in range(1, 6):
+            with open(f"{db_path}.corrupt-2026010{day}T000000000000Z-wal", "wb") as fh:
+                fh.write(b"x")
+        vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        stamps = {f.replace("-wal", "").replace("-shm", "") for f in _kept_files(db_path)}
+        assert len(stamps) == vault_index.DAMAGED_INDEX_KEEP
+
+    @pytest.mark.parametrize("size,kept", [(0, 0), (50, 1), (6000, 1)])
+    def test_empty_or_half_written_file_is_rebuilt(self, seeded, size, kept):
+        """SQLite reads an empty file as a new database, so there is nothing to keep."""
+        vault, db_path = seeded
+        os.truncate(db_path, size)
+        vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
+        conn.close()
+        assert len([f for f in _kept_files(db_path) if not f.endswith(("-wal", "-shm"))]) == kept
+
+    def test_error_after_the_schema_removal_does_not_claim_the_index_was_kept(self, seeded, monkeypatch, capsys):
+        vault, db_path = seeded
+        monkeypatch.setattr(vault_index, "_needs_body_migration", lambda conn: True)
+        real = vault_index._connect
+        calls = []
+
+        def connect(path):
+            calls.append(path)
+            if len(calls) == 2:
+                raise _sqlite_error("database or disk is full", 13)
+            return real(path)
+
+        monkeypatch.setattr(vault_index, "_connect", connect)
+        with pytest.raises(sqlite3.OperationalError, match="SQLite code 13"):
+            vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        err = capsys.readouterr().err
+        assert "index kept" not in err
+        assert "already removed" in err
+
+    def test_schema_still_unusable_after_its_rebuild_is_rebuilt(self, seeded, monkeypatch):
+        vault, db_path = seeded
+        monkeypatch.setattr(vault_index, "_needs_body_migration", lambda conn: True)
+        vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
+        conn.close()
+        assert len(_kept_files(db_path)) == 1
+
+    @pytest.mark.parametrize("message,code,cls,damaged", [
+        ("database disk image is malformed", 11, sqlite3.DatabaseError, True),
+        ("database disk image is malformed", 267, sqlite3.DatabaseError, True),  # SQLITE_CORRUPT_VTAB
+        ("file is not a database", 26, sqlite3.DatabaseError, True),
+        # Python before 3.11: no code, so the class decides, whatever the message.
+        ("database disk image is malformed", None, sqlite3.DatabaseError, True),
+        ("file is not a database", None, sqlite3.DatabaseError, True),
+        ("fts5: corruption on page 12, segment 1, table \"notes_fts\"", None, sqlite3.DatabaseError, True),
+        ("vtable constructor failed: notes_fts", None, sqlite3.DatabaseError, True),
+        ("", None, sqlite3.DatabaseError, True),
+        ("disk I/O error", 10, sqlite3.OperationalError, False),
+        ("unsupported file format", 1, sqlite3.DatabaseError, False),  # the code wins over the class
+        ("malformed JSON", None, sqlite3.OperationalError, False),
+        ("database is locked", None, sqlite3.OperationalError, False),
+        ("unable to open database file", None, sqlite3.OperationalError, False),
+        ("UNIQUE constraint failed: notes.path", None, sqlite3.IntegrityError, False),
+    ])
+    def test_damage_is_read_from_the_code_then_the_class(self, message, code, cls, damaged):
+        assert vault_index._is_damaged_index(_sqlite_error(message, code, cls)) is damaged
+
+    def test_wal_made_during_the_move_stays_with_the_old_index(self, seeded, monkeypatch):
+        """A session opens the old index after its -wal moved and before the index does."""
+        vault, db_path = seeded
+        with open(db_path + "-wal", "wb") as fh:
+            fh.write(b"first")
+        real = os.rename
+
+        def rename(src, dest):
+            if src == db_path:
+                for suffix in ("-wal", "-shm"):
+                    with open(db_path + suffix, "wb") as fh:
+                        fh.write(b"late")
+            return real(src, dest)
+
+        monkeypatch.setattr(vault_index.os, "rename", rename)
+        kept = vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        for suffix in ("", "-wal", "-shm"):
+            assert not os.path.exists(db_path + suffix)
+        for path, content in ((kept + "-wal", b"first"), (kept + "-late-wal", b"late"), (kept + "-late-shm", b"late")):
+            with open(path, "rb") as fh:
+                assert fh.read() == content
+            assert os.stat(path).st_mode & 0o777 == 0o600
+
+    def test_move_back_does_not_overwrite_a_wal_made_meanwhile(self, seeded, monkeypatch, capsys):
+        vault, db_path = seeded
+        with open(db_path + "-wal", "wb") as fh:
+            fh.write(b"first")
+        real = os.rename
+
+        def rename(src, dest):
+            if src == db_path:
+                with open(db_path + "-wal", "wb") as fh:
+                    fh.write(b"late")
+                raise PermissionError(13, "denied")
+            return real(src, dest)
+
+        monkeypatch.setattr(vault_index.os, "rename", rename)
+        with pytest.raises(PermissionError):
+            vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        with open(db_path + "-wal", "rb") as fh:
+            assert fh.read() == b"late"
+        (moved,) = _kept_files(db_path)
+        with open(os.path.join(os.path.dirname(db_path), moved), "rb") as fh:
+            assert fh.read() == b"first"
+        assert "could not move" in capsys.readouterr().err
+
+    def test_set_just_kept_survives_a_clock_that_went_back(self, seeded):
+        vault, db_path = seeded
+        for day in range(1, 4):
+            with open(f"{db_path}.corrupt-2999010{day}T000000000000Z", "wb") as fh:
+                fh.write(b"x")
+        kept = vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        assert _access_paths(kept) == ["marker"]
+        mains = [f for f in _kept_files(db_path) if not f.endswith(("-wal", "-shm"))]
+        assert len(mains) == 3
+        assert os.path.basename(db_path) + ".corrupt-29990101T000000000000Z" not in mains
+
+    def test_pruning_skips_what_it_cannot_delete_and_other_names(self, seeded, capsys):
+        vault, db_path = seeded
+        stamps = [f"2026010{day}T000000000000Z" for day in range(1, 5)]
+        os.mkdir(f"{db_path}.corrupt-{stamps[0]}")  # cannot be removed as a file
+        others = [f"{db_path}.corrupt-{stamps[0]}.bak", db_path.replace("test.db", "testXdb") + f".corrupt-{stamps[0]}"]
+        for path in [f"{db_path}.corrupt-{stamp}" for stamp in stamps[1:]] + others:
+            with open(path, "wb") as fh:
+                fh.write(b"x")
+        vault_index._set_index_aside(db_path, vault_index._file_id(db_path))
+        assert os.path.isdir(f"{db_path}.corrupt-{stamps[0]}")
+        assert not os.path.exists(f"{db_path}.corrupt-{stamps[1]}")
+        assert os.path.exists(f"{db_path}.corrupt-{stamps[2]}")
+        assert all(os.path.exists(path) for path in others)
+        assert "could not delete an old damaged index" in capsys.readouterr().err
+
+    def test_file_is_checked_again_under_the_lock(self, seeded, monkeypatch):
+        vault, db_path = seeded
+        damaged_id = vault_index._file_id(db_path)
+        real = fcntl.flock
+
+        def flock(fd, op):  # another process replaces the index just before the lock is ours
+            os.rename(db_path, db_path + ".gone")
+            with open(db_path, "wb") as fh:
+                fh.write(b"fresh")
+            return real(fd, op)
+
+        monkeypatch.setattr(vault_index.fcntl, "flock", flock)
+        with pytest.raises(OSError, match="another process has replaced it"):
+            vault_index._set_index_aside(db_path, damaged_id)
+        with open(db_path, "rb") as fh:
+            assert fh.read() == b"fresh"
+
+    def test_rebuild_that_fails_names_the_error_and_the_kept_file(self, seeded, monkeypatch, capsys):
+        vault, db_path = seeded
+        with open(db_path, "wb") as fh:
+            fh.write(b"not sqlite" * 100)
+        monkeypatch.setattr(vault_index, "_sync", _raise(_sqlite_error("database or disk is full", 13)))
+        with pytest.raises(sqlite3.OperationalError, match="SQLite code 13"):
+            vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        last = capsys.readouterr().err.strip().splitlines()[-1]
+        kept = [f for f in _kept_files(db_path) if not f.endswith(("-wal", "-shm"))]
+        assert "OperationalError, SQLite code 13; index not rebuilt" in last
+        assert last.endswith(kept[0])
+
+    def test_failed_schema_removal_does_not_claim_the_index_is_gone(self, seeded, monkeypatch, capsys):
+        vault, db_path = seeded
+        monkeypatch.setattr(vault_index, "_needs_body_migration", lambda conn: True)
+        monkeypatch.setattr(vault_index.os, "remove", _raise(PermissionError(13, "denied")))
+        real = vault_index._connect
+        calls = []
+
+        def connect(path):
+            calls.append(path)
+            if len(calls) == 2:
+                raise _sqlite_error("database or disk is full", 13)
+            return real(path)
+
+        monkeypatch.setattr(vault_index, "_connect", connect)
+        with pytest.raises(sqlite3.OperationalError, match="SQLite code 13"):
+            vault_index.ensure_index(vault, self.FOLDERS, db_path=db_path)
+        assert _access_paths(db_path) == ["marker"]
+        assert "index kept, not rebuilt" in capsys.readouterr().err
+
+    def test_connect_closes_the_connection_it_cannot_set_up(self, tmp_path, monkeypatch):
+        closed = []
+
+        class Broken:
+            def execute(self, sql):
+                raise _sqlite_error("file is not a database", 26, sqlite3.DatabaseError)
+
+            def close(self):
+                closed.append(True)
+
+        monkeypatch.setattr(vault_index.sqlite3, "connect", lambda *a, **k: Broken())
+        with pytest.raises(sqlite3.DatabaseError):
+            vault_index._connect(str(tmp_path / "x.db"))
+        assert closed == [True]
 
 
 # ---------------------------------------------------------------------------
